@@ -37,7 +37,8 @@ func (f *fakeTranslator) Stats() domain.Stats    { return f.stats }
 
 type fakeProviders struct {
 	tested config.Provider
-	// fetched 记录 FetchModels 收到的 Provider，供断言「脱敏密钥被还原」
+	// fetched 记录 FetchModels 收到的 Provider——当前没有用例读它；
+	// 原先的用途「断言脱敏密钥被还原」已随哨兵机制删除。
 	fetched config.Provider
 	// models 是 FetchModels 的返回值，测试按需覆盖
 	models providers.ModelList

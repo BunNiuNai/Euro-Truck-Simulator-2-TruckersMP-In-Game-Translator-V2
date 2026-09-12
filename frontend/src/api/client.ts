@@ -133,7 +133,7 @@ export const api = {
       timeoutMs: 10_000,
     }),
 
-  /** Provider 列表。**不含 api_key**——密钥从不离开 Go 进程。 */
+  /** Provider 列表。**不含 api_key**——需要密钥的地方读 GET /api/config。 */
   getProviders: () => rest<ProviderInfo[]>('/api/providers'),
 
   /** 连通性测试。传完整 Provider（含密钥），后端只用来发一次请求，不落盘。 */

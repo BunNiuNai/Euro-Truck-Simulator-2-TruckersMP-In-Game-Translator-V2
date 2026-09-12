@@ -103,7 +103,7 @@ func TestPutConfigUpdatesKey(t *testing.T) {
 	}
 }
 
-// 用户清空密钥（非掩码的空串）应当真的清空。
+// 用户清空密钥（空串）应当真的清空。
 // 这是「留空表示不修改」方案最容易搞错的地方，所以单独测。
 func TestPutConfigClearsKey(t *testing.T) {
 	s, ts, _, _, _ := newTestServer(t)
@@ -123,7 +123,7 @@ func TestPutConfigClearsKey(t *testing.T) {
 }
 
 // Config() 必须返回深拷贝：调用方改了返回值不能影响服务器本体。
-// 浅拷贝会让上面那个「脱敏」动作直接把内存里的真实密钥覆盖掉。
+// 浅拷贝会让调用方的改动直接落到内存里的真实配置上。
 func TestConfigReturnsDeepCopy(t *testing.T) {
 	s, _, _, _, _ := newTestServer(t)
 
@@ -146,11 +146,11 @@ func TestConfigReturnsDeepCopy(t *testing.T) {
 	}
 }
 
-// 脱敏之后服务器上的密钥必须完好——这是「GET 一次配置就丢密钥」那个事故的回归测试。
+// 反复 GET 之后服务器上的密钥必须完好——这是「GET 一次配置就丢密钥」那个事故的回归测试。
 func TestGetConfigDoesNotCorruptServerState(t *testing.T) {
 	s, ts, _, _, _ := newTestServer(t)
 
-	// 先 GET 若干次（每次都会走脱敏路径）
+	// 先 GET 若干次
 	for i := 0; i < 3; i++ {
 		getJSON(t, ts.URL+"/api/config")
 	}
