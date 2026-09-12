@@ -15,9 +15,11 @@
  * V1 的这两处没有 weight / timeout / api_format 输入框——它们只在从预设
  * 添加时由预设填充。这里保持一致。
  *
- * ⚠️ 密钥**不回显**：GET /api/config 返回占位符 `__UNCHANGED__`
- * （见 backend/internal/api/api.go 的 MaskedAPIKey）。所以：输入框留空 = 不改动
- * （提交时回传占位符，服务器按 id 找回原密钥）；填新值 = 更新；点清除 = 真的清空。
+ * ⚠️ 密钥是**直接回显**的：GET /api/config 返回真实密钥，输入框显示的就是它
+ * （与 V1 一致，`main.py:1318` 也是把真密钥填进输入框）。清空输入框 = 真的清空。
+ *
+ * 曾经有过一套「不回显 + `__UNCHANGED__` 哨兵」，已整套删除；删除原因见
+ * backend/internal/api/api.go 的 handleConfig 说明。
  */
 import { computed, ref } from 'vue'
 import { api, ApiError } from '../../api/client'
@@ -38,15 +40,12 @@ const testing = ref(false)
 /**
  * 该 Provider 是否已配置密钥。
  *
- * ⚠️ `__UNCHANGED__` 表示**已配置**，不是"没配"：后端持有真实密钥，
- * 只是不回显（密钥不离开 Go 进程，见 api.MaskedAPIKey）。
+ * 只有**空串**才代表未配置——密钥直接回显，值是真实的。
  *
- * 这里原先写成 `api_key !== '' && api_key !== MASKED`，把哨兵和空串一起
- * 判成"没有密钥"。后果是保存过一次之后再打开设置，界面上永远显示
- * 「尚未配置 / 输入新密钥」——而大模型其实一直能用。
- * 用户看到的状态和实际状态相反，只会以为密钥没存进去，然后反复重填。
- *
- * 只有**空串**才代表未配置。
+ * 历史坑（已随哨兵机制一起删除）：曾经把空串和 `__UNCHANGED__` 哨兵一起判成
+ * "没有密钥"，于是保存过一次之后再打开设置，界面永远显示「尚未配置 / 输入新密钥」，
+ * 而模型其实一直能用——用户看到的状态和实际状态相反，只会反复重填。
+ * 现在没有哨兵了，判据只有一条，**别再往里加特例**。
  */
 function hasKey(p: Provider | undefined): boolean {
   return !!p && p.api_key !== ''
@@ -198,8 +197,7 @@ function failSummary(i: number): string {
  *
  * 发的是 providers.value[i] 本身（与 testAll 一样），不是重新 GET /api/config
  * 拉一份——用户可能刚改完 endpoint 还没保存，用界面上这份才符合直觉。
- * 密钥同理：api_key 是 __UNCHANGED__ 时后端自己按 id 还原成真密钥
- * （handleProviderModels 里的还原分支），前端不做任何特殊处理。
+ * 密钥同理：界面里就是真实密钥，前端不做任何特殊处理。
  */
 async function fetchModelsFor(i: number): Promise<void> {
   const p = providers.value[i]
@@ -373,7 +371,7 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
           />
         </Field>
 
-        <Field label="API Key / 密钥" :hint="hasKey(p) ? '已配置，留空则不修改' : '尚未配置'">
+        <Field label="API Key / 密钥">
           <!-- 密钥**直接回显**（V1 的做法：`main.py:1318` 把真实密钥填进输入框，
                `:1377` 保存时读它）。type=password 只是视觉遮挡，不改变"框里就是
                当前值"这个语义——所以「留空」等于清空，想保留就别动它。 -->

@@ -168,7 +168,7 @@ export interface ProviderInfo {
   enabled: boolean
   apiFormat: string
   weight: number
-  /** 是否已配置密钥——密钥本身从不离开 Go 进程 */
+  /** 是否已配置密钥——密钥本身不在这份列表里，见 GET /api/config */
   hasKey: boolean
 }
 

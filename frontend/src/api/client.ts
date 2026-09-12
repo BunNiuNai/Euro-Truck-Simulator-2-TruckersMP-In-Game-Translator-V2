@@ -133,7 +133,7 @@ export const api = {
       timeoutMs: 10_000,
     }),
 
-  /** Provider 列表。**不含 api_key**——密钥从不离开 Go 进程。 */
+  /** Provider 列表。**不含 api_key**——需要密钥的地方读 GET /api/config。 */
   getProviders: () => rest<ProviderInfo[]>('/api/providers'),
 
   /** 连通性测试。传完整 Provider（含密钥），后端只用来发一次请求，不落盘。 */
@@ -148,10 +148,12 @@ export const api = {
    * 拉取某个 Provider 的可用模型列表（设置页「Model / 模型」右侧的 📥 按钮）。
    *
    * 请求体与 testProvider **完全一样**：就是把 Provider 配置对象本身发过去。
-   * 这不是巧合——前端手里那份配置来自 GET /api/config，`api_key` 是
-   * `__UNCHANGED__` 占位符，后端会按 id 还原成真密钥（handleProviderModels
-   * 里的同一个还原分支）。所以这里**不要**做任何密钥相关的特殊处理，
-   * 也拿不到真密钥可传。
+   * 这不是巧合——两个端点要的都是"用户此刻在界面上看到的那个 Provider"，
+   * 而不是再去 GET /api/config 拉一份（用户可能刚改完、还没保存）。
+   *
+   * 密钥就是真密钥：`api_key` 早已不再走占位符（哨兵机制已整套删除，
+   * 见 backend/internal/api/api.go 的 handleConfig 说明），后端拿到的就是
+   * 内存里的真值。这里**不要**做任何密钥特殊处理。
    *
    * ⚠️ timeoutMs 必须**大于**后端的 15 秒。反过来（前端先超时）会得到最恼人
    * 的结果：界面报「超时」，而后端那次请求其实还在跑、甚至马上就成功了。
