@@ -574,7 +574,7 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	// 曾经需要：V2 自创过「__UNCHANGED__ 哨兵 + 按 id 还原」，那时 GET /api/config
 	// 回的是占位符，不还原就会把占位符当 Bearer 发出去，凡是已保存密钥的 Provider
 	// 一律测出 401——用户只会以为自己的 Key 坏了。那套机制已整套删除，
-	// 原因见本文件 handleConfig 上方 445-452 行。
+	// 原因见本文件 handleConfig 上方的说明。
 	//
 	// 现在与 V1 一致（`main.py:1379-1391` 用的就是内存里的真实密钥）：
 	// GET 回真值、界面直接回显、PUT 原样写回，加密只发生在落盘那一刻。
@@ -607,7 +607,7 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 与测试端点同理：**不需要**还原密钥，前端回传的就是真实密钥
-	// （哨兵机制已整套删除，见 handleConfig 上方 445-452 行的说明）。
+	// （哨兵机制已整套删除，见 handleConfig 上方的说明）。
 
 	// 独立给超时：FetchModels 打的是外部网络，不能跟着请求的 ctx 无限等。
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

@@ -104,7 +104,7 @@ func TestPutConfigUpdatesKey(t *testing.T) {
 }
 
 // 用户清空密钥（空串）应当真的清空。
-// 这是「留空表示不修改」方案最容易搞错的地方，所以单独测。
+// 这是「空串即清空」最容易搞错的地方，所以单独测。
 func TestPutConfigClearsKey(t *testing.T) {
 	s, ts, _, _, _ := newTestServer(t)
 

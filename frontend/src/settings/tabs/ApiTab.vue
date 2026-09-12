@@ -371,7 +371,7 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
           />
         </Field>
 
-        <Field label="API Key / 密钥" :hint="hasKey(p) ? '已配置，留空则不修改' : '尚未配置'">
+        <Field label="API Key / 密钥">
           <!-- 密钥**直接回显**（V1 的做法：`main.py:1318` 把真实密钥填进输入框，
                `:1377` 保存时读它）。type=password 只是视觉遮挡，不改变"框里就是
                当前值"这个语义——所以「留空」等于清空，想保留就别动它。 -->
