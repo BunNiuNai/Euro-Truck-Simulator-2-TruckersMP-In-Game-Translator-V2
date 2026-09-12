@@ -151,7 +151,7 @@
 | E12 | 非文字内容跳过翻译 | `chat_dictionary.py:394` `is_non_translatable`、`translator.py:719` `_should_skip` | `dictionary` | 1 | 纯标点/数字/emoji 直接原样显示 |
 | E13 | **五层术语处理** | `chat_dictionary.py:11/74/107/114/127/150` | `dictionary` | 1 | 俚语本地命中零 API；`rec ban` 结构化拼接正确 |
 | ~~E14~~ | ~~多 Provider 轮转分流~~ | `translator.py:268` 的 `_rr_index` **只在 `__init__` 被设为 0，全项目无任何读取** | ❌ **不存在**：V1 只有并行竞速，没有轮转 | — | **不实现**（实现它等于新增功能，违反 P1）。见 D12 |
-| E15 | Provider 权重排序 | `ProviderConfig.weight` | `providers` | 2 | 高 `weight` 优先 |
+| ~~E15~~ | ~~Provider 权重排序~~ | `ProviderConfig.weight` | ❌ **不实现** | — | **V1 运行时同样从未被读取**（全仓零读取点，属继承性死配置）。V2 保留字段以兼容配置，但**不实现排序**——实现它等于凭空造 V1 没有的行为，违反 P1。此前本行写的"高 weight 优先"是**承诺了一个不存在的行为**，2026-09-12 修正 |
 | E16 | API 格式双支持（OpenAI / Anthropic） | `ProviderConfig.api_format`、`provider_presets.py:28` `build_endpoint` | `providers` | 2 | ✅ 已实现，但**V1 的 Anthropic 分支是坏的**（见 D13）：V2 用顶层 `system` 字段 + `content[0].text` 解析修正。20 个预设中 19 个用 openai、1 个（anthropic）用 anthropic 格式 |
 | E17 | 一键测试全部 Provider | `main.py:1379` `_test_all_providers`、`translator.py:755` `test_connection` | `providers` + API | 2 | 逐个返回连通状态与延迟 |
 | E18 | 语言检测（14 种） | `translator.py:77` `detect_language`（`test_language_detect.py` 14 例） | `engine/langdetect` | 1 | 14 个用例全通过 |
