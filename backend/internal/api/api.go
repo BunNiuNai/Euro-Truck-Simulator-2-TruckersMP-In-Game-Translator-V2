@@ -206,8 +206,12 @@ func (s *Server) UpdateConfig(mutate func(*config.Config)) {
 
 // Config 返回当前配置的**深拷贝**（只读用途）。
 //
-// 必须是深拷贝：调用方（例如 GET /api/config 的密钥脱敏）会改返回值，
-// 浅拷贝会让它改到真实配置本体。
+// 必须是深拷贝：返回值被当作**快照**持有（落盘、健康检查、SSE 负载），
+// 而配置本体会被 UpdateConfig 就地改写。浅拷贝只有顶层结构体是新的，
+// LLMProviders / AdMessages 这些切片仍与本体共享底层数组——
+// 快照会跟着本体一起变，那就不是快照了。
+//
+// ⚠️ 改这段之前先看 config.Clone 与 secrets_test.go：深拷贝语义被测试钉住。
 func (s *Server) Config() *config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
