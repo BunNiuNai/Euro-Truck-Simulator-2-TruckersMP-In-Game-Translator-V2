@@ -224,9 +224,15 @@ func TestCrossLanguageHelloPingShutdown(t *testing.T) {
 
 	// 3) 未实现的消息必须明确回报 UNSUPPORTED，而不是静默忽略
 	//
-	// 用 tray.set 而不是 hotkey.set：hotkey 已经实现了（会回 stateChanged），
-	// 这个用例要的是一个**确实还没实现**的消息类型。
-	resp, err := client.Call(ctx, "tray.set", map[string]any{"enabled": false})
+	// ⚠️ 消息名取协议表里没有的 `bogus.*`——这是**命名约定，不是机制保证**：
+	// 协议没禁止谁将来注册一个 bogus.* 消息，那样本用例会再次失效（fail-loud，
+	// 修法与这次同型）。真正不能做的是拿真实能力名充当"未实现"。
+	//
+	// 本用例原先写的是 tray.set——写的时候托盘确实还没实现。后来托盘实现了，
+	// 它开始返回 event.stateChanged，用例随之变成恒失败（而产品侧其实是对的）。
+	// 真实能力名会随时间一个个失效，`bogus.*` 不会：dispatch.cpp 的兜底分支
+	// 对任何未注册的消息类型都返回 UNSUPPORTED。
+	resp, err := client.Call(ctx, "bogus.set", map[string]any{"enabled": false})
 	if err != nil {
 		t.Fatalf("调用未实现消息失败: %v", err)
 	}
