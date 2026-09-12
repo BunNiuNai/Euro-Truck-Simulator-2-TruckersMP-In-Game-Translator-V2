@@ -246,6 +246,32 @@ POST /api/providers/models  →  success=true, latencyMs=61, error='', 94 个模
 
 ---
 
+## ⚠️ 一个坑：**程序开着的时候 `go test ./internal/ipc` 会失败**
+
+本轮踩到一次，差点误报成"代码回归"。实测：
+
+```
+# 程序在跑（translator_native.exe 常驻）
+--- FAIL: TestCrossLanguageHelloPingShutdown (5.02s)
+--- FAIL: TestClientDetectsPeerClose (5.01s)
+FAIL	…/internal/ipc	10.328s
+ok 包数 = 12   FAIL 包数 = 1
+
+# 杀掉 ets2-translator.exe 与 translator_native.exe 之后
+ok  …/internal/ipc	0.423s
+ok 包数 = 13   FAIL 包数 = 0
+```
+
+**原因**：`ipc` 的跨语言用例会 spawn 一个 `translator_native.exe` 去过命名管道握手，
+而 native 有**单实例保护**——已经有一个在跑时，新起的那个**启动即退出（退出码 2）**，
+测试于是卡在握手上直到 5 秒超时。
+
+**这不是代码问题，是测试隔离问题**（用例没有把自己与真实运行的实例隔离开）。
+判据很好认：**两个用例都恰好卡在 5.0 秒左右**。看到这个形态先看有没有程序在跑，
+不要急着怀疑代码。
+
+---
+
 ## 本轮改过的用户数据（全部已还原）
 
 | 动作 | 还原方式 | 核对 |
