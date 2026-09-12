@@ -474,7 +474,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		//
 		// 代价说明：密钥会经过我们**自己的前端进程**。那不是第三方，就是本程序
 		// 的 WebView2 窗口；而 V1 是放在同一个进程里，差别不构成风险等级的提升。
-		// 「密钥不离开 Go 进程」是 V2 自加的约束（ADR 里写的），不是 V1 的行为。
+		// 「密钥不离开 Go 进程」是 V2 自加的约束，不是 V1 的行为。
 		writeOK(w, s.Config())
 
 	case http.MethodPut, http.MethodPost:
