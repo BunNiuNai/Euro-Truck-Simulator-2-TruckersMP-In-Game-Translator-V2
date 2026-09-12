@@ -11,16 +11,16 @@
 | `domain` | 领域对象与错误码 | `message_types.py` |
 | `ingest` | Source 接口 + chatlog 实现 | `monitor.py` |
 | `engine` | 批处理 / 混合语言 / 语言检测 / 后处理 | `translator.py` |
-| `providers` | 竞速 / 轮转 / 熔断 / 模型拉取 / 连通测试 | `translator.py` + `model_fetcher.py` |
+| `providers` | **并行竞速** / 熔断 / 模型拉取 / 连通测试（**没有轮转**——V1 的 `_rr_index` 全项目无读取，不存在该功能） | `translator.py` + `model_fetcher.py` |
 | `dictionary` | 五层术语处理 | `chat_dictionary.py` |
 | `cache` | LRU 1000 + 同文本合并 | `translator.py` |
 | `config` | 配置 / DPAPI / 原子写 / 热重载 | `config.py` |
 | `logger` | 日志轮转 + 内存缓冲 | `logger.py` |
 | `task` | 广告发送器 / 发送链路 | `main.py` + `compose_sender.py` |
-| `sink` | 输出层 | `overlay.py` |
-| `capability` | 期望状态重放（ADR-012，内部机制） | 新增 |
+| ~~`sink`~~ | **只有 `doc.go`、零引用**——输出实际由 `api.Server.Publish` 直发 | `overlay.py` |
+| ~~`capability`~~ | **只有 `doc.go`、零引用**——期望状态重放的实现在 `internal/native` | 新增 |
 | `ipc` | Named Pipe 帧编解码 + 心跳 | 新增 |
-| `api` | REST + WebSocket | 新增 |
+| `api` | REST + SSE（ADR-016；**不是 WebSocket**） | 新增 |
 
 ## 依赖策略
 

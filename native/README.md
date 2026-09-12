@@ -8,12 +8,13 @@
 |---|---|---|
 | `src/json.*` | ✅ 已实现 | 极简 JSON DOM（自测 75 项断言全过） |
 | `src/pipe.*` | ✅ 已实现 | Named Pipe 服务端 + 帧编解码（含短读短写循环） |
-| `src/main.cpp` | ✅ 已实现 | 消息分发：`native.hello` / `ping` / `shutdown` |
-| `hotkey/` | ⬜ 未实现 | `RegisterHotKey` + 消息循环（V1 实际用的是轮询，见 ADR-015 / Q9） |
-| `tray/` | ⬜ 未实现 | `Shell_NotifyIcon` + 右键菜单 |
-| `input/` | ⬜ 未实现 | `SendInput` + 剪贴板 |
-| `window/` | ⬜ 未实现 | 透明置顶、毛玻璃、穿透、拖拽缩放、单实例互斥体 |
-| `webview/` | ⬜ 未实现 | WebView2 宿主（ADR-013） |
+| `src/main.cpp` | ✅ 已实现 | **传输与生命周期**：单实例、建管道、消息泵、收发帧（文件头写明「消息分发在 dispatch.cpp」） |
+| `src/dispatch.cpp` | ✅ 已实现 | **消息分发**：17 种命令的处理与回复（抽出来是为了能脱离管道自测） |
+| `src/hotkey.*` | ✅ 已实现 | `RegisterHotKey` 为主 + 50ms 轮询降级；降级如实上报（36 断言） |
+| `src/tray.*` | ✅ 已实现 | `Shell_NotifyIcon` + 右键菜单；**跑在自己的线程上**（`TrackPopupMenu` 是模态的）74 断言 |
+| `src/input.*` | ✅ 已实现 | `SendInput` + 剪贴板（33 断言，含真实剪贴板往返） |
+| `src/window.*` | ✅ 已实现 | 透明置顶、毛玻璃、穿透、拖拽缩放、单实例互斥体（120 断言） |
+| `src/webview.*` | ✅ 已实现 | WebView2 宿主（ADR-013）；**未找到 SDK 时整模块降级为空实现**，能力清单如实不含 `webview` |
 | ~~`overlay/`~~ | ❌ 取消 | DirectX 渲染层（ADR-011 / ADR-014） |
 | ~~`capture/`~~ | ❌ 取消 | WGC 捕获（Q3 已决不做） |
 
