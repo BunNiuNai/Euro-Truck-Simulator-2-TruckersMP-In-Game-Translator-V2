@@ -109,9 +109,8 @@ type Config struct {
 //
 // 为什么必须有：`c := *other` 这样的浅拷贝会与本体共享 LLMProviders 的
 // 底层数组和 ExtraHeaders/ExtraBody 这两个 map，调用方一改就改到了真实配置。
-// 举例：给 GET /api/config 做密钥脱敏时，若用的是浅拷贝，
-// 脱敏就会把内存里的真实密钥覆盖成掩码，随后的保存会把掩码写进磁盘，
-// 用户的密钥就永久丢了。
+// 举例：调用方把快照里的 `LLMProviders[0].Model` 改掉，浅拷贝会让它改到本体，
+// 随后一次落盘就把这个改动永久写进磁盘——而调用方以为自己只是在改临时副本。
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil

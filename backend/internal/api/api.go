@@ -206,10 +206,10 @@ func (s *Server) UpdateConfig(mutate func(*config.Config)) {
 
 // Config 返回当前配置的**深拷贝**（只读用途）。
 //
-// 必须是深拷贝：返回值被当作**快照**持有（落盘、健康检查、SSE 负载），
-// 而配置本体会被 UpdateConfig 就地改写。浅拷贝只有顶层结构体是新的，
-// LLMProviders / AdMessages 这些切片仍与本体共享底层数组——
-// 快照会跟着本体一起变，那就不是快照了。
+// 必须是深拷贝：返回值被当作**快照**持有——GET /api/config 把它整份序列化出去、
+// 落盘路径用它做保存、健康检查从它读字段；而配置本体会被 UpdateConfig 就地改写。
+// 浅拷贝只有顶层结构体是新的，LLMProviders / AdMessages 这些切片仍与本体共享
+// 底层数组——快照会跟着本体一起变，那就不是快照了。
 //
 // ⚠️ 改这段之前先看 config.Clone 与 secrets_test.go：深拷贝语义被测试钉住。
 func (s *Server) Config() *config.Config {
@@ -539,7 +539,8 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 		Enabled  bool   `json:"enabled"`
 		Format   string `json:"apiFormat"`
 		Weight   int    `json:"weight"`
-		// 注意：**不返回 api_key**（密钥不离开 Go 进程）
+		// 注意：**不返回 api_key**——真实密钥只在 GET /api/config 里下发，
+		// 设置页的 Provider 卡片读的是那一份。
 		HasKey bool `json:"hasKey"`
 	}
 	out := make([]item, 0, len(cfg.LLMProviders))
