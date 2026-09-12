@@ -44,24 +44,41 @@ Translator-V2\frontend\dist\                  前端产物（已内嵌进 EXE）
 单 EXE **已实测**：拷进空目录双击即可运行——自动解出内嵌的前端、native 与 resources，
 建出悬浮窗并按需弹出设置页。数据目录固定在 `%USERPROFILE%\Documents\ETS2 Translator V2\`。
 
-### 代码规模（实测）
+### 代码规模
 
-| 平面 | 文件 | 行数 |
-|---|---|---|
-| Go 源码（不含测试） | 46 | 8,300 |
-| TypeScript / Vue | 31 | 4,994 |
-| C++（src + include） | 17 | 4,030 |
-| **合计** | **94** | **约 17,300** |
+> 这里**故意不写行数**：手写的数字必然过期——本文档上一版的三项行数就全部低于实际
+> （Go 8,300 → 实测 11,261；前端 4,994 → 6,346；C++ 4,030 → 7,388）。
+> 需要数字时现算：
 
+    # Go（不含测试）
+    find backend -name '*.go' ! -name '*_test.go' | wc -l
+    find backend -name '*.go' ! -name '*_test.go' -exec cat {} + | wc -l
+    # 前端
+    find frontend/src -type f \( -name '*.ts' -o -name '*.vue' \) -exec cat {} + | wc -l
+    # C++（只算手写源码，**排除** native/build/ 与 native/tests/）
+    find native/src native/include -type f \( -name '*.cpp' -o -name '*.h' \) -exec cat {} + | wc -l
+
+量级（2026-09-12 实测）：Go 约 1.1 万行、前端约 0.6 万行、C++ 约 0.5 万行；
 另有 20 个 Go 测试文件、6 个 C++ 测试套件。
 
-### 验证状态（最近一次全量执行）
+### 验证状态
 
-```
-Go     build=0  vet=0  13 个包全绿  FAIL=0
-前端   vue-tsc --noEmit exit 0；vite build exit 0
-C++    ctest 6/6 套件通过；443 断言（逐套件 105/120/75/74/36/33）
-```
+> 结论会过期，**命令不会**。下面是取得结论的方式，动手前自己跑一遍：
+
+    cd backend   && GOCACHE=Y:/翻译器项目/Translator-V2/.gocache go build ./... \
+                 && GOCACHE=Y:/翻译器项目/Translator-V2/.gocache go test ./...
+    cd frontend  && npm run build          # 内部先跑 vue-tsc --noEmit
+    # C++：测试二进制在 dist/，不在 build/（这一点找错过两次）
+    cd dist && for t in translator_native_tests.exe translator_native_window_tests.exe \
+      translator_native_dispatch_tests.exe translator_native_tray_tests.exe \
+      translator_native_hotkey_tests.exe translator_native_input_tests.exe; do ./$t | tail -1; done
+
+2026-09-12 实测（接手轮）：Go 13 包全绿；前端 exit 0（JS 115.82 KB / CSS 31.70 KB）；
+C++ 6 套件 443 断言全过（75/120/105/74/36/33）。
+
+⚠️ 上一版这里写的是「13 个包全绿 FAIL=0」——当时确实如此，但后来
+`internal/ipc` 的用例因为"拿 tray.set 充当未实现消息、而托盘后来实现了"而失效，
+这句话在若干轮里都是**不成立**的。**别把本节的结论当成当前事实，跑一遍再说。**
 
 ---
 
