@@ -1,9 +1,9 @@
-﻿# Translator V2 —— 导出一棵"只含代码"的树，用于发布到公开仓库
+﻿# Translator V2 —— 导出代码与根 README，用于发布到公开仓库
 #
 # 为什么是脚本而不是手工挑文件：这个动作每次发布都要做一遍，手挑必然
 # 漏掉或多带。判据固定为「git 跟踪的文件 − 下面那组排除模式」：
 #   · 新增的**代码**文件会自动进入导出树（这是我们要的）
-#   · 新增的**文档**目录必须显式加进 $Exclude（这是有意的）
+#   · 根目录 README.md 必须保留；旧的 docs/ 与子目录说明不随导出发布
 # 宁可文档意外出现（一眼能看见），也不要代码意外消失（编译不过，
 # 但报错原因不指向导出脚本）。
 #
@@ -27,18 +27,16 @@ $V2 = Split-Path -Parent $PSScriptRoot
 # ——"除文档外都上传"变成了"除文档外还少了两个代码文件"，而且从排除表的
 # 字面看不出这件事。现在按**文件类型**排除，不用目录。
 $Exclude = @(
-    '^docs/',                        # docs/ 下的内部记录（$Allow 里那三份除外）
+    '^docs/',                        # docs/ 下的内部记录
     '/README\.md$',                  # 子目录的 README.md（**根目录那份是项目门面，要发**）
     '^tools/baseline/RESULTS-v1\.md$' # V1 基线测量报告
 )
 
 # 例外：即使命中 $Exclude 也保留。
 #
-# 目前**故意为空**。曾经想用它放行三份设计文档（architecture / language-assignment
-# / migration-matrix）以避免 README 里的死链，但用户明确要求：**仓库里不要任何
-# 纯文字说明性文件**，README 的链接改为不上传那三份（链接已从 README 里删掉）。
-# 机制保留，是给将来真需要"排除表误伤某个代码文件"时用的——那种情况留个口子
-# 比整条规则重写划算。加进来之前先确认它**不是文档**。
+# 目前**故意为空**；项目只保留根目录 README.md 这一份完整说明，旧的分拆文档
+# 已合并进 README。机制保留，是给将来真需要"排除表误伤某个代码文件"时用的；
+# 加进来之前先确认它**不是旧说明文档**。
 $Allow = @()
 
 # 必须存在的文件：缺任何一个就中止。
@@ -46,7 +44,7 @@ $Allow = @()
 # `//go:embed all:<目录>` 会让 go build 直接失败（pattern matches no files）。
 # 它们是构建要件，不是文档，所以**不在**排除表里。
 $MustHave = @(
-    'README.md',                     # 项目门面，README 里的链接指着下面那三份
+    'README.md',                     # 项目入口与唯一完整说明
     'backend/go.mod',
     'backend/internal/embedded/frontend/README.txt',
     'backend/internal/embedded/native/README.txt',
