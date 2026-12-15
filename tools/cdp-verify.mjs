@@ -6,14 +6,16 @@
 //
 // 用法：
 //   node tools/cdp-verify.mjs <cdp-port> <app-origin>
-//   node tools/cdp-verify.mjs 9333 http://127.0.0.1:8799
+//   node tools/cdp-verify.mjs 9333 http://127.0.0.1:8791
 //
-// 退出码：0 = 全部通过；1 = 有失败；2 = 连不上 CDP。
+// 退出码：0 = 全部通过；1 = 有失败或验证过程异常；2 = 连不上 CDP/找不到目标页。
+// 默认 app-origin 与 tools/run-ui.ps1 的默认端口一致（8791）。
 
-const [, , cdpPort = '9333', appOrigin = 'http://127.0.0.1:8799'] = process.argv;
+const [, , cdpPort = '9333', appOrigin = 'http://127.0.0.1:8791'] = process.argv;
 
 async function targets() {
   const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+  if (!r.ok) throw new Error(`CDP /json 返回 HTTP ${r.status}`);
   return (await r.json()).filter(t => t.type === 'page');
 }
 
@@ -66,8 +68,15 @@ function check(name, pass, detail) {
   console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
 }
 
+async function main() {
 // ── 连上目标页 ────────────────────────────────────────────────
-const pages = await targets();
+let pages;
+try {
+  pages = await targets();
+} catch (err) {
+  console.error(`连不上 CDP（端口 ${cdpPort}）：${err.message}`);
+  process.exit(2);
+}
 const appPage = pages.find(t => t.url.startsWith(appOrigin));
 if (!appPage) {
   console.error(`找不到 ${appOrigin} 的页面目标。现有目标：`);
@@ -76,7 +85,13 @@ if (!appPage) {
 }
 console.log(`目标页：${appPage.url}\n`);
 
-const c = await connect(appPage.webSocketDebuggerUrl);
+let c;
+try {
+  c = await connect(appPage.webSocketDebuggerUrl);
+} catch (err) {
+  console.error(`连不上目标页的 CDP WebSocket：${err.message}`);
+  process.exit(2);
+}
 await c.send('Runtime.enable');
 await c.send('Log.enable');       // 收集浏览器日志（含网络/安全错误）
 await c.send('Page.enable');
@@ -84,9 +99,9 @@ await c.send('Page.enable');
 // 先**强制重新导航**到悬浮窗：脚本读的是导航之后的页面，不依赖 Edge 里
 // 之前恰好停在什么状态。（初版没做这一步，结果读到的是上一次遗留的错误页，
 // 一次就误判了四项。）
+c.events.length = 0;              // 只清掉本轮导航前的旧事件，保留加载期间的报错
 await c.send('Page.navigate', { url: `${appOrigin}/?page=overlay` });
 await new Promise(r => setTimeout(r, 4000));
-c.events.length = 0;              // 清掉导航前的旧事件
 
 // ── ① 页面有内容（不是白屏）────────────────────────────────
 const bodyLen = await evaluate(c, 'document.body.innerText.trim().length');
@@ -133,7 +148,7 @@ check('密钥框假提示已消失', hintLeak === false, hintLeak ? '**仍然出
 const hasKeyInput = await evaluate(c, '!!document.querySelector("input[type=password]")');
 check('密钥输入框存在', hasKeyInput === true);
 
-// ── ⑤ 页面有没有报错（诊断用，不算判据）────────────────────
+// ── ⑤ 页面有没有报错（浏览器日志/未捕获异常也算失败）────────
 const errs = [
   ...c.events.filter(e => e.method === 'Log.entryAdded' && e.params.entry.level === 'error')
     .map(e => e.params.entry.text),
@@ -142,8 +157,16 @@ const errs = [
 ];
 console.log(`\n控制台错误 ${errs.length} 条：`);
 errs.slice(0, 10).forEach(t => console.log('  · ' + t.slice(0, 160)));
+check('页面无控制台错误或未捕获异常', errs.length === 0,
+  errs.length ? `${errs.length} 条（见上）` : '无');
 
 c.close();
 const failed = results.filter(r => !r.pass);
 console.log(`\n合计 ${results.length} 项，失败 ${failed.length} 项`);
 process.exit(failed.length ? 1 : 0);
+}
+
+main().catch(err => {
+  console.error(`验证过程异常：${err && err.stack ? err.stack : err}`);
+  process.exit(1);
+});

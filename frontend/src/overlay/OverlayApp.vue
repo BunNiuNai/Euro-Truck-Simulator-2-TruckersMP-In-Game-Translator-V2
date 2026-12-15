@@ -25,6 +25,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onEvent, onResync } from '../composables/useEvents'
 import { appendMessage, clearMessages, setMaxMessages, useMessages } from '../composables/useMessages'
+import { lastCopyableText } from '../composables/messageModel'
 import { applyStats, refreshStats, useStats } from '../composables/useStats'
 import { refreshHealth, setServerName, useHealth } from '../composables/useHealth'
 import { loadConfig, useConfig } from '../composables/useConfig'
@@ -74,8 +75,30 @@ const { start: startDrag } = useWindowDrag()
 // ── 右键菜单 ──
 const menu = ref<{ visible: boolean; x: number; y: number }>({ visible: false, x: 0, y: 0 })
 
+const EDITABLE_SELECTOR =
+  'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
+
+/**
+ * 输入控件永远用系统菜单（粘贴、全选等）；聊天正文只有在确实选中了文字时
+ * 才保留系统“复制”菜单，普通空白处右键仍打开自绘菜单。
+ */
+function shouldUseNativeContextMenu(e: MouseEvent): boolean {
+  const target = e.target
+  if (!(target instanceof Element)) return false
+  if (target.closest(EDITABLE_SELECTOR)) return true
+  if (target.closest('.selectable')) {
+    const selection = window.getSelection()
+    return Boolean(selection && !selection.isCollapsed && selection.toString().trim() !== '')
+  }
+  return false
+}
+
 function openMenu(e: MouseEvent): void {
-  // 必须阻止浏览器默认菜单，否则两个菜单会叠在一起
+  if (shouldUseNativeContextMenu(e)) {
+    closeMenu()
+    return
+  }
+  // 只有自绘菜单才阻止浏览器默认菜单；不能连输入框的原生编辑菜单一起吞掉。
   e.preventDefault()
   menu.value = { visible: true, x: e.clientX, y: e.clientY }
 }
@@ -135,7 +158,15 @@ function handleEvent(env: Envelope): void {
     }
     case 'config.reloaded':
       // 字号/显示开关可能刚被改过，重新拉一份
-      void loadConfig().then(() => setMaxMessages(display.value.maxMessages))
+      void loadConfig()
+        .then(() => setMaxMessages(display.value.maxMessages))
+        .catch((e: unknown) =>
+          showNotice(
+            `重新加载配置失败：${e instanceof Error ? e.message : String(e)}`,
+            'error',
+            4000,
+          ),
+        )
       break
     default:
       // 其它事件（provider.health / log.appended / ad.* …）悬浮窗不关心
@@ -169,14 +200,16 @@ function handleEvent(env: Envelope): void {
  * 重试时若窗口已不可见（等价于 V1 的 `root.state() == "withdrawn"` 检查）就放弃：
  * 那说明悬浮窗被藏起来了，再抢焦点只会打断用户正在别的程序里打的字。
  */
+const focusRetryTimers: number[] = []
+
 function focusInputWithRetry(): void {
   const focusOnce = (): void => {
     if (document.visibilityState === 'hidden') return
     inputRef.value?.focus()
   }
   focusOnce()
-  window.setTimeout(focusOnce, 50)
-  window.setTimeout(focusOnce, 150)
+  focusRetryTimers.push(window.setTimeout(focusOnce, 50))
+  focusRetryTimers.push(window.setTimeout(focusOnce, 150))
 }
 
 /**
@@ -193,14 +226,15 @@ function onHotkey(id: string): void {
       break
 
     case 'copy': {
-      // 复制**最后一条**译文——V1 的复制热键就是这个语义
-      const last = messages.value[messages.value.length - 1]
-      if (!last) {
+      // 取最新一条可复制的真实译文：跳过本地 Sent/System、占位和错误文案；
+      // 未翻译/空译文时复制原文，不把上一条的有效内容挡住。
+      const text = lastCopyableText(messages.value)
+      if (!text) {
         showNotice('还没有可复制的译文', 'warn', 2000)
         return
       }
       void api
-        .copyToClipboard(last.translated)
+        .copyToClipboard(text)
         .catch((e) => showNotice(`复制失败：${e instanceof Error ? e.message : String(e)}`, 'error', 3000))
       break
     }
@@ -224,7 +258,11 @@ function onHotkey(id: string): void {
  * 否则统计条会停在旧数字，服务器名也可能过期。
  */
 async function resync(): Promise<void> {
-  await Promise.allSettled([refreshHealth(), refreshStats(), loadConfig()])
+  const results = await Promise.allSettled([refreshHealth(), refreshStats(), loadConfig()])
+  if (results.every((r) => r.status === 'rejected')) {
+    const first = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    throw first?.reason ?? new Error('后端快照全部加载失败')
+  }
 }
 
 onMounted(async () => {
@@ -244,6 +282,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   for (const d of disposers) d()
   disposers.length = 0
+  for (const timer of focusRetryTimers) window.clearTimeout(timer)
+  focusRetryTimers.length = 0
 })
 
 /** 供菜单/热键使用 */
@@ -255,9 +295,8 @@ defineExpose({
 </script>
 
 <template>
-  <!-- 右键菜单绑在根上：V1 只绑在消息文本上（overlay.py:349），那会导致
-       在窗口别处右键「毫无反应」——用户会以为窗口坏了。V2 扩到整个窗口，
-       行为是 V1 的超集（新增，不是改变）。 -->
+  <!-- 右键菜单绑在根上：非编辑区域自绘菜单；输入控件和已选中的聊天正文
+       保留 WebView 原生菜单，避免吞掉粘贴/复制能力。 -->
   <div class="overlay" @contextmenu="openMenu">
     <!-- 行 0：2px 主色蓝高亮条 -->
     <div class="accent-line" />
@@ -327,18 +366,58 @@ defineExpose({
 
 <style scoped>
 .overlay {
+  position: relative;
+  isolation: isolate;
   height: 100%;
   display: flex;
   flex-direction: column;
-  /* V1 的 1px 描边线蓝外框（overlay.py 用 padx=1 的 Frame 实现） */
-  border: 1px solid var(--stroke-strong);
+  color: var(--text);
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--overlay-radius);
   overflow: hidden;
+  /* 只有这层背景读取 --window-alpha。WebView 与 Windows 窗口都保持完全不透明，
+     因此滑块再低，文字、图标和滚动条也不会跟着变淡。 */
+  background: linear-gradient(
+    145deg,
+    rgba(var(--overlay-bg-start), var(--window-alpha)) 0%,
+    rgba(var(--overlay-bg-end), var(--window-alpha)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 var(--overlay-top-highlight),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+}
+
+/* 柔光只用强调色，不随主题变成灰色；跟随透明度一起淡入淡出。 */
+.overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      112% 80% at 100% 0%,
+      color-mix(in srgb, var(--accent) 28%, transparent) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      88% 72% at 0% 100%,
+      color-mix(in srgb, var(--accent) 14%, transparent) 0%,
+      transparent 66%
+    );
+  opacity: calc(var(--window-alpha) * 0.9);
 }
 
 .accent-line {
   flex: none;
   height: 2px;
-  background: var(--accent);
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    color-mix(in srgb, var(--accent) 54%, transparent) 58%,
+    transparent 100%
+  );
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
 /* ── 边缘缩放热区 ──
@@ -410,20 +489,24 @@ defineExpose({
 .rule {
   flex: none;
   height: 1px;
-  background: var(--stroke-strong);
-  opacity: 0.5;
-  margin: 0 10px;
+  background: linear-gradient(90deg, transparent, var(--stroke-strong) 12%, var(--stroke-strong) 88%, transparent);
+  opacity: 0.8;
+  margin: 0 12px;
 }
 
 .notice {
   flex: none;
-  margin: 2px 10px 0;
-  padding: 2px 8px;
+  margin: 5px 12px 0;
+  padding: 4px 10px;
   background: var(--layer-flyout);
   /* V1 的提示条沿用的是 10pt 那档 → 13px */
-  font-size: 13px;
-  font-weight: bold;
+  font-size: 12.5px;
+  font-weight: 600;
   text-align: center;
+  border: 1px solid var(--overlay-border);
+  border-radius: 8px;
+  box-shadow: 0 3px 12px var(--overlay-shadow);
+  text-shadow: var(--overlay-text-shadow);
 }
 
 .notice.error {

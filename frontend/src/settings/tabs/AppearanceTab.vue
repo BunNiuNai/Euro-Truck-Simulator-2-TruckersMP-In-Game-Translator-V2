@@ -9,11 +9,18 @@
  * window_mode 只有两个值（standalone / overlay），与 V1 一致（ADR-011）。
  * 使用前提必须写在界面上：独占全屏下任何独立窗口都显示不出来（ADR-014）。
  */
-import { computed } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import type { AppConfig } from '../../api/types'
 import { currentConfig, patchConfig } from '../../composables/useConfig'
 import { previewTheme, type ThemeMode } from '../../composables/useTheme'
+import { normalizeHex } from '../../composables/themeColor'
 import Field from '../components/Field.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import {
+  validateConfig,
+  type ConfigIssue,
+  type ValidatorRegistry,
+} from '../validation'
 
 
 const cfg = computed(() => currentConfig())
@@ -53,16 +60,82 @@ function setOpacity(v: number): void {
 }
 
 /**
- * 把当前主色应用到界面。
- * accent_color 在 V1 里从未被任何代码读过（缺陷 D1）；这里让它真正驱动
- * --accent，两个窗口统一生效。
+ * 强调色输入采用「本地草稿 + 只有合法值才写入配置」：
+ * - 草稿保存用户正在输入的内容（哪怕暂时是 `#12` 这种无效片段），输入框不会被
+ *   配置回写打断；
+ * - 只有 normalizeHex 通过的值才 patchConfig；CSS 变量由 useTheme 监听配置统一
+ *   计算/应用（包含色阶和 on 色），本组件不再直接写 `--accent` 绕过主题。
+ * - 因此无效输入不会进配置、不会进 localStorage，也不会卡住 dirty。
  */
-function applyAccent(hex: string): void {
-  update({ accent_color: hex })
-  if (/^#[0-9a-fA-F]{6}$/.test(hex)) {
-    document.documentElement.style.setProperty('--accent', hex)
-  }
+const accentDraft = ref('')
+watch(
+  () => cfg.value?.accent_color,
+  (value) => {
+    const next = typeof value === 'string' ? value : ''
+    const nextNormalized = normalizeHex(next)
+    // 用户正在输入合法缩写（如 #3b8）时，配置里收到的是展开后的 #33bb88；
+    // 二者语义相同就不要回写输入框，否则会把正在输入的草稿截断。失焦时再规范化。
+    if (nextNormalized !== null && normalizeHex(accentDraft.value) === nextNormalized) return
+    accentDraft.value = next
+  },
+  { immediate: true },
+)
+
+const issues = computed<ConfigIssue[]>(() => (cfg.value ? validateConfig(cfg.value) : []))
+function issueOf(field: keyof AppConfig): string {
+  return issues.value.find((item) => item.field === field)?.message ?? ''
 }
+
+const accentError = computed(() => {
+  if (!normalizeHex(accentDraft.value)) {
+    return '强调色格式无效：请输入 #RGB 或 #RRGGBB，例如 #3b82f6'
+  }
+  return issueOf('accent_color')
+})
+
+const accentPickerValue = computed(() => normalizeHex(cfg.value?.accent_color) ?? '#4494fc')
+
+function applyAccent(normalized: string): void {
+  if (normalized !== cfg.value?.accent_color) update({ accent_color: normalized })
+}
+
+function onAccentText(event: Event): void {
+  const raw = (event.target as HTMLInputElement).value
+  accentDraft.value = raw
+  const normalized = normalizeHex(raw)
+  if (normalized) applyAccent(normalized)
+}
+
+function onAccentPick(event: Event): void {
+  const normalized = normalizeHex((event.target as HTMLInputElement).value)
+  if (!normalized) return
+  accentDraft.value = normalized
+  applyAccent(normalized)
+}
+
+/** 失焦时把合法的简写/无 # 写法显示为规范 #rrggbb；非法草稿保留让错误继续可见。 */
+function onAccentBlur(): void {
+  const normalized = normalizeHex(accentDraft.value)
+  if (normalized) accentDraft.value = normalized
+}
+
+// 草稿非法时配置仍是旧的有效值，validateConfig(cfg) 发现不了；把本 tab 的
+// 即时校验注册给 SettingsApp，点保存时也会拦住并聚焦到颜色输入框。
+const validators = inject<ValidatorRegistry | null>('settings-validators', null)
+const unregister = validators?.register({
+  validate: () =>
+    accentError.value
+      ? [
+          {
+            field: 'accent_color',
+            focusId: 'setting-accent-color',
+            message: accentError.value,
+            tab: 'appearance',
+          },
+        ]
+      : [],
+})
+onBeforeUnmount(() => unregister?.())
 </script>
 
 <template>
@@ -75,12 +148,14 @@ function applyAccent(hex: string): void {
         native 窗口的材质深浅，避免出现「浅色内容 + 深色材质」的错配。
       </p>
 
-      <div class="theme-grid">
+      <div class="theme-grid" role="group" aria-label="主题模式">
         <button
           v-for="t in themes"
           :key="t.key"
+          type="button"
           class="theme-card"
           :class="{ active: currentTheme === t.key }"
+          :aria-pressed="currentTheme === t.key"
           @click="pickTheme(t.key)"
         >
           <!-- 预览缩略图：左侧栏 + 内容区，用固定配色展示主题本身 -->
@@ -113,8 +188,13 @@ function applyAccent(hex: string): void {
         独占全屏下任何独立窗口都无法显示（ADR-014：不做进程注入）。
       </p>
 
-      <Field label="Game Name / 游戏昵称" hint="用于识别自己发的消息（不翻译）">
+      <Field
+        label="Game Name / 游戏昵称"
+        hint="用于识别自己发的消息（不翻译）"
+        for-id="setting-player-name"
+      >
         <input
+          id="setting-player-name"
           class="input wide"
           :value="cfg.player_name"
           placeholder="游戏内昵称"
@@ -122,8 +202,14 @@ function applyAccent(hex: string): void {
         />
       </Field>
 
-      <Field label="不透明度" :hint="`${Math.round(cfg.window_opacity * 100)}%`">
+      <Field
+        label="不透明度"
+        :hint="`${Math.round(cfg.window_opacity * 100)}%`"
+        :error="issueOf('window_opacity')"
+        for-id="setting-window-opacity"
+      >
         <input
+          id="setting-window-opacity"
           class="slider"
           type="range"
           min="0.2"
@@ -134,8 +220,13 @@ function applyAccent(hex: string): void {
         />
       </Field>
 
-      <Field label="鼠标穿透" hint="开启后悬浮窗不再接收鼠标">
+      <Field
+        label="鼠标穿透"
+        hint="开启后悬浮窗不再接收鼠标"
+        for-id="setting-click-through"
+      >
         <ToggleSwitch
+          id="setting-click-through"
           :model-value="cfg.click_through"
           @update:model-value="update({ click_through: $event })"
         />
@@ -146,8 +237,14 @@ function applyAccent(hex: string): void {
     <section class="card">
       <h3>文字</h3>
 
-      <Field label="字号" :hint="`${cfg.font_size}px`">
+      <Field
+        label="字号"
+        :hint="`${cfg.font_size}px`"
+        :error="issueOf('font_size')"
+        for-id="setting-font-size"
+      >
         <input
+          id="setting-font-size"
           class="slider"
           type="range"
           min="9"
@@ -158,22 +255,38 @@ function applyAccent(hex: string): void {
         />
       </Field>
 
-      <Field label="显示原文" hint="在译文下方以次要色显示一行原文">
+      <Field
+        label="显示原文"
+        hint="在译文下方以次要色显示一行原文"
+        for-id="setting-show-original"
+      >
         <ToggleSwitch
+          id="setting-show-original"
           :model-value="cfg.show_original_text"
           @update:model-value="update({ show_original_text: $event })"
         />
       </Field>
 
-      <Field label="语言标签" hint="在玩家名前显示 [英语] 这类标签">
+      <Field
+        label="语言标签"
+        hint="在玩家名前显示 [英语] 这类标签"
+        for-id="setting-show-language-label"
+      >
         <ToggleSwitch
+          id="setting-show-language-label"
           :model-value="cfg.show_language_label"
           @update:model-value="update({ show_language_label: $event })"
         />
       </Field>
 
-      <Field label="Max Messages / 最大消息数" hint="超出后从最旧的开始丢弃">
+      <Field
+        label="Max Messages / 最大消息数"
+        hint="超出后从最旧的开始丢弃"
+        :error="issueOf('max_messages')"
+        for-id="setting-max-messages"
+      >
         <input
+          id="setting-max-messages"
           class="input narrow"
           type="number"
           min="10"
@@ -190,18 +303,29 @@ function applyAccent(hex: string): void {
       <p class="note">
         V1 里这个配置项从未被任何代码读取（缺陷 D1），V2 起真正驱动两个窗口的主色。
       </p>
-      <Field label="颜色">
+      <Field
+        label="颜色"
+        hint="支持 #RGB / #RRGGBB；合法输入会立即预览，点击保存后才写入配置"
+        :error="accentError"
+        for-id="setting-accent-color"
+      >
         <input
           class="color"
           type="color"
-          :value="/^#[0-9a-fA-F]{6}$/.test(cfg.accent_color) ? cfg.accent_color : '#4494fc'"
-          @input="applyAccent(($event.target as HTMLInputElement).value)"
+          aria-label="选择强调色"
+          :value="accentPickerValue"
+          @input="onAccentPick"
         />
         <input
+          id="setting-accent-color"
           class="input"
-          :value="cfg.accent_color"
+          :value="accentDraft"
+          :aria-invalid="accentError ? 'true' : undefined"
           placeholder="#4494fc"
-          @input="applyAccent(($event.target as HTMLInputElement).value)"
+          spellcheck="false"
+          autocomplete="off"
+          @input="onAccentText"
+          @blur="onAccentBlur"
         />
       </Field>
     </section>

@@ -10,6 +10,9 @@
 #   pwsh -File tools\test-window-interaction.ps1 -Test resize
 #   pwsh -File tools\test-window-interaction.ps1 -Test menu
 #   pwsh -File tools\test-window-interaction.ps1 -Test all
+#
+# 退出码：0 = 所选用例均通过；1 = 有用例失败或截图/调用异常；2 = 找不到悬浮窗。
+# 脚本会移动真实鼠标、注入前台输入；不能在锁屏、无桌面或用户正在操作时运行。
 
 param(
     [ValidateSet('drag', 'resize', 'menu', 'settings', 'all')]
@@ -44,6 +47,7 @@ public class Act {
 '@
 
 [void][Act]::SetProcessDPIAware()
+$ErrorActionPreference = 'Stop'
 
 $MDOWN = 0x0002; $MUP = 0x0004; $RDOWN = 0x0008; $RUP = 0x0010
 
@@ -54,8 +58,15 @@ function Get-Rect {
 }
 
 function Move-To([int]$x, [int]$y) {
-    [void][Act]::SetCursorPos($x, $y)
+    if (-not [Act]::SetCursorPos($x, $y)) { throw "SetCursorPos($x,$y) 失败" }
     Start-Sleep -Milliseconds 60
+}
+
+function Invoke-Capture([string]$Path) {
+    $ps = (Get-Process -Id $PID).Path
+    & $ps -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'capture-overlay.ps1') -Out $Path | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "capture-overlay.ps1 失败（exit $LASTEXITCODE）：$Path" }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "截图文件不存在：$Path" }
 }
 
 # 按下 → 分步移动 → 抬起。分步是必须的：一步跳到位的话
@@ -78,7 +89,22 @@ $script:hwnd = [Act]::FindWindowClass('ETS2TranslatorOverlayV2', [IntPtr]::Zero)
 if ($script:hwnd -eq [IntPtr]::Zero) { Write-Output '未找到悬浮窗'; exit 2 }
 
 $orig = New-Object Act+POINT
-[void][Act]::GetCursorPos([ref]$orig)
+if (-not [Act]::GetCursorPos([ref]$orig)) { throw 'GetCursorPos 失败' }
+
+$script:cursorRestored = $false
+function Restore-OriginalCursor {
+    if (-not $script:cursorRestored) {
+        [void][Act]::SetCursorPos($orig.X, $orig.Y)
+        $script:cursorRestored = $true
+        Write-Output "光标已还原到 $($orig.X),$($orig.Y)"
+    }
+}
+
+trap {
+    try { Restore-OriginalCursor } catch { }
+    Write-Output "[ERROR] 交互测试异常终止：$_"
+    exit 1
+}
 
 $before = Get-Rect
 $w = $before.Right - $before.Left
@@ -106,9 +132,9 @@ if ($Test -eq 'drag' -or $Test -eq 'all') {
     Write-Output ("  结果: 移动 ({0},{1})  期望约 (140,80)" -f $mx, $my)
 
     if ([Math]::Abs($mx) -gt 100 -and [Math]::Abs($my) -gt 50) {
-        Write-Output '  [PASS] 拖动生效'; $pass++
+        Write-Output '  [PASS] 窗口位置出现与拖动方向、幅度相符的变化'; $pass++
     } else {
-        Write-Output '  [FAIL] 窗口没动 —— app-region: drag 未生效'; $fail++
+        Write-Output '  [FAIL] 窗口位置未达到预期（拖动未生效，或抓取点/前台状态不符）'; $fail++
     }
     $before = $after
     $w = $before.Right - $before.Left; $h = $before.Bottom - $before.Top
@@ -131,9 +157,9 @@ if ($Test -eq 'resize' -or $Test -eq 'all') {
     Write-Output ("  结果: 尺寸变化 ({0},{1})  期望约 (120,90)" -f $dw, $dh)
 
     if ([Math]::Abs($dw) -gt 80 -and [Math]::Abs($dh) -gt 60) {
-        Write-Output '  [PASS] 缩放生效'; $pass++
+        Write-Output '  [PASS] 窗口尺寸出现与拖动方向、幅度相符的变化'; $pass++
     } else {
-        Write-Output '  [FAIL] 尺寸没变 —— 边缘没交给宿主窗口，或缺少 WS_THICKFRAME'; $fail++
+        Write-Output '  [FAIL] 窗口尺寸未达到预期（缩放未生效，或抓取点/前台状态不符）'; $fail++
     }
     $before = $after
     Write-Output ''
@@ -159,7 +185,7 @@ if ($Test -eq 'menu' -or $Test -eq 'all') {
 
     Move-To 0 0  # 先把光标挪开，免得它自己的悬停高亮污染对比
     Start-Sleep -Milliseconds 300
-    & (Join-Path $PSScriptRoot 'capture-overlay.ps1') -Out $shotBefore | Out-Null
+    Invoke-Capture $shotBefore
 
     Move-To $cx $cy
     [Act]::mouse_event($RDOWN, 0, 0, 0, [IntPtr]::Zero)
@@ -169,7 +195,7 @@ if ($Test -eq 'menu' -or $Test -eq 'all') {
 
     # 截图会把光标画进去吗？不会——CopyFromScreen 不含光标，所以菜单本身
     # 是唯一的变量。
-    & (Join-Path $PSScriptRoot 'capture-overlay.ps1') -Out $shotAfter | Out-Null
+    Invoke-Capture $shotAfter
 
     Add-Type -AssemblyName System.Drawing
     $a = [System.Drawing.Bitmap]::FromFile($shotBefore)
@@ -231,14 +257,14 @@ if ($Test -eq 'settings' -or $Test -eq 'all') {
     $shotAfter = Join-Path $ShotDir 'settings-menu-after.png'
     Move-To 0 0
     Start-Sleep -Milliseconds 300
-    & (Join-Path $PSScriptRoot 'capture-overlay.ps1') -Out $shotBefore | Out-Null
+    Invoke-Capture $shotBefore
 
     Move-To $cx $cy
     [Act]::mouse_event($RDOWN, 0, 0, 0, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 60
     [Act]::mouse_event($RUP, 0, 0, 0, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 700
-    & (Join-Path $PSScriptRoot 'capture-overlay.ps1') -Out $shotAfter | Out-Null
+    Invoke-Capture $shotAfter
 
     Add-Type -AssemblyName System.Drawing
     $ba = [System.Drawing.Bitmap]::FromFile($shotBefore)
@@ -317,6 +343,11 @@ if ($Test -eq 'settings' -or $Test -eq 'all') {
     Write-Output ''
 }
 
-[void][Act]::SetCursorPos($orig.X, $orig.Y)
+Restore-OriginalCursor
 Write-Output "── 汇总: 通过 $pass  失败 $fail ──"
-Write-Output "光标已还原到 $($orig.X),$($orig.Y)"
+if ($fail -gt 0) {
+    Write-Output '交互测试存在失败项'
+    exit 1
+}
+Write-Output '所选交互测试全部通过'
+exit 0

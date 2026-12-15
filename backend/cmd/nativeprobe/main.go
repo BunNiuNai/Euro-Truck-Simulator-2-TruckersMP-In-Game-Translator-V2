@@ -33,6 +33,16 @@ type probe struct {
 }
 
 func (p *probe) call(what, msgType string, payload any) map[string]any {
+	return p.callWithPolicy(what, msgType, payload, false)
+}
+
+// callExpectedError 发送一条负向测试请求。调用方必须随后检查具体 code；
+// 这里只允许格式正确的 event.error / ok:false，普通成功仍按失败处理。
+func (p *probe) callExpectedError(what, msgType string, payload any) map[string]any {
+	return p.callWithPolicy(what, msgType, payload, true)
+}
+
+func (p *probe) callWithPolicy(what, msgType string, payload any, expectError bool) map[string]any {
 	p.steps++
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -42,27 +52,63 @@ func (p *probe) call(what, msgType string, payload any) map[string]any {
 		p.fail(what, "调用失败: "+err.Error())
 		return nil
 	}
+	return p.acceptResponse(what, msgType, resp.Type, resp.Payload, expectError)
+}
 
+// acceptResponse 是响应契约的纯检查部分，单独拆出以便离线单测。
+// 普通成功响应必须显式 ok:true；native.hello 的成功类型 native.ready 不带 ok。
+// 负向请求仅接受 ok:false 的 event.error，并返回其 payload 供检查 code。
+func (p *probe) acceptResponse(what, msgType, respType string, payload []byte, expectError bool) map[string]any {
+	if len(payload) == 0 {
+		p.fail(what, "响应缺少 payload")
+		return nil
+	}
 	var body map[string]any
-	if len(resp.Payload) > 0 {
-		if err := json.Unmarshal(resp.Payload, &body); err != nil {
+	if err := json.Unmarshal(payload, &body); err != nil || body == nil {
+		if err != nil {
 			p.fail(what, "响应不是 JSON 对象: "+err.Error())
-			return nil
+		} else {
+			p.fail(what, "响应不是 JSON 对象")
 		}
+		return nil
 	}
 
-	// event.error 是 native 明确的失败回报，不能当成成功
-	if resp.Type == "event.error" {
-		code, _ := body["code"].(string)
-		msg, _ := body["message"].(string)
-		p.fail(what, fmt.Sprintf("native 回报错误 [%s] %s", code, msg))
+	if respType == "event.error" {
+		code, codeOK := body["code"].(string)
+		message, _ := body["message"].(string)
+		ok, okIsBool := body["ok"].(bool)
+		if codeOK && code != "" && okIsBool && !ok {
+			if expectError {
+				if !p.quiet {
+					fmt.Printf("  ✓ %-22s %s -> 预期错误 [%s]\n", what, msgType, code)
+				}
+				return body
+			}
+			p.fail(what, fmt.Sprintf("native 回报错误 [%s] %s", code, message))
+			return body
+		}
+		p.fail(what, "event.error 格式不完整（要求 ok:false、非空 code）")
 		return body
 	}
-	if ok, has := body["ok"]; has {
-		if b, _ := ok.(bool); !b {
+
+	if expectError {
+		p.fail(what, fmt.Sprintf("预期 event.error，实际收到 %s", respType))
+		return body
+	}
+	ok, okIsBool := body["ok"].(bool)
+	if msgType == "native.hello" {
+		if respType != "native.ready" {
+			p.fail(what, fmt.Sprintf("握手响应类型为 %s，期望 native.ready", respType))
+			return body
+		}
+	} else if okIsBool {
+		if !ok {
 			p.fail(what, fmt.Sprintf("ok=false: %v", body["message"]))
 			return body
 		}
+	} else {
+		p.fail(what, "成功响应缺少布尔 ok:true")
+		return body
 	}
 
 	if !p.quiet {
@@ -103,6 +149,43 @@ func (p *probe) expectNested(what string, body map[string]any, section, key stri
 		return
 	}
 	p.expect(what, sub, key, want)
+}
+
+// expectApplied 把重放结果从“数组非空”收紧为“请求的每段都在 applied，且没有 skipped”。
+func (p *probe) expectApplied(what string, body map[string]any, want ...string) {
+	if body == nil {
+		return
+	}
+	p.steps++
+	applied, ok := body["applied"].([]any)
+	if !ok {
+		p.fail(what, "响应缺少 applied 数组")
+		return
+	}
+	skipped, ok := body["skipped"].([]any)
+	if !ok {
+		p.fail(what, "响应缺少 skipped 数组")
+		return
+	}
+	got := make(map[string]bool, len(applied))
+	for _, item := range applied {
+		if name, ok := item.(string); ok {
+			got[name] = true
+		}
+	}
+	for _, name := range want {
+		if !got[name] {
+			p.fail(what, fmt.Sprintf("applied 缺少 %q", name))
+			return
+		}
+	}
+	if len(skipped) != 0 {
+		p.fail(what, fmt.Sprintf("重放有跳过项: %v", skipped))
+		return
+	}
+	if !p.quiet {
+		fmt.Printf("  ✓ %-22s applied 包含 %v\n", what, want)
+	}
 }
 
 func main() {
@@ -190,9 +273,7 @@ func main() {
 		applied, _ := replay["applied"].([]any)
 		skipped, _ := replay["skipped"].([]any)
 		fmt.Printf("  · 重放已应用: %v / 已跳过: %v\n", applied, skipped)
-		if len(applied) == 0 {
-			p.fail("重放期望状态", "display 段没有被应用")
-		}
+		p.expectApplied("重放期望状态", replay, "display", "hotkeys")
 	}
 
 	// 8) 心跳：连续 3 次，验证应答序号回带正确
@@ -216,7 +297,7 @@ func main() {
 	// ⚠️ 这里以前拿 hotkey.set 当「未实现」的例子——它早就实现了，探针会
 	//    一直报假失败。现在协议里已没有未实现的命令，所以只能用一个真正
 	//    未知的类型来验证这条不变量。
-	unknown := p.call("未知能力回报", "totally.unknown", map[string]any{})
+	unknown := p.callExpectedError("未知能力回报", "totally.unknown", map[string]any{})
 	p.expect("未知能力回报", unknown, "code", "UNSUPPORTED")
 
 	// 留出时间让人肉眼看一眼窗口

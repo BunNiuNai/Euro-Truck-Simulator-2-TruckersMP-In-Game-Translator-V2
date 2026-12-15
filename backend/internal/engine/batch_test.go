@@ -233,7 +233,7 @@ func TestBatchBypassesSelfAndCachedMessages(t *testing.T) {
 		return strings.ReplaceAll(s, "hello", "你好")
 	}}
 	tr := newTranslator(t, llm, true)
-	tr.Cache.Put("hello cached", "已缓存的译文")
+	tr.Cache.Put(tr.cacheKey("hello cached", tr.targetNow(), tr.llmScope(tr.targetNow())), "已缓存的译文")
 
 	self := batchEvent(0, "你好世界")
 	self.IsSelf = true

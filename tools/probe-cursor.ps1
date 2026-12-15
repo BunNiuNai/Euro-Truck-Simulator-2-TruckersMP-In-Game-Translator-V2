@@ -1,16 +1,18 @@
-﻿# 探测悬浮窗边缘的「归属」：把光标移到指定点，读回该点下的窗口与当前鼠标指针形状。
+﻿# 诊断：把光标移到悬浮窗的探测点，读回该点下的窗口与当前鼠标指针形状。
 #
-# 原理：鼠标缩放要生效，必须满足两个条件——
-#   a) 那个像素归**宿主窗口**（而不是 WebView2 子窗口）所有，宿主才能收到 WM_NCHITTEST；
-#   b) 宿主对 WM_NCHITTEST 返回了缩放类 HT 码，系统才会给出缩放指针。
-# 读回的形状是缩放箭头就说明两条都成立，这是从外部能拿到的最硬的证据
-# （比截图可靠：截图只能看出颜色，看不出谁在接管鼠标）。
+# 注意：这套「宿主窗口边缘命中 → WM_NCHITTEST」判据是旧实现的历史诊断。
+# 当前缩放走前端 mousedown → IPC，WebView2 应满幅，宿主边缘命中已不是要求。
+# 因此默认只报告探测结果，不把未出现 IDC_SIZE* 当失败；-RequireResize 可显式
+# 要求至少一个探测点拿到系统缩放指针，用于仍采用宿主边缘缩放的版本。
+# 退出码：0 = 探测完成（或 -RequireResize 满足）；1 = 机械探测失败或要求未满足；
+#         2 = 未找到窗口 / 参数或 Win32 调用错误。
 #
 # 用法:
 #   pwsh -File tools\probe-cursor.ps1                     # 探窗口四条边
 #   pwsh -File tools\probe-cursor.ps1 -X 815 -Y 623       # 探指定屏幕坐标
+#   pwsh -File tools\probe-cursor.ps1 -RequireResize      # 显式要求缩放指针
 
-param([int]$X = [int]::MinValue, [int]$Y = [int]::MinValue)
+param([int]$X = [int]::MinValue, [int]$Y = [int]::MinValue, [switch]$RequireResize)
 
 Add-Type @'
 using System;
@@ -75,19 +77,36 @@ function Name-Cursor([IntPtr]$h) {
 $hwnd = [CurProbe]::FindWindowClass('ETS2TranslatorOverlayV2', [IntPtr]::Zero)
 if ($hwnd -eq [IntPtr]::Zero) { Write-Output '未找到悬浮窗'; exit 2 }
 
+$hasX = $X -ne [int]::MinValue
+$hasY = $Y -ne [int]::MinValue
+if ($hasX -xor $hasY) {
+    Write-Output '错误：指定点必须同时给出 -X 和 -Y'
+    exit 2
+}
+
 $r = New-Object CurProbe+RECT
-[void][CurProbe]::GetWindowRect($hwnd, [ref]$r)
+if (-not [CurProbe]::GetWindowRect($hwnd, [ref]$r)) {
+    Write-Output '错误：GetWindowRect 失败（窗口可能已销毁）'
+    exit 2
+}
 $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+if ($w -le 0 -or $h -le 0) {
+    Write-Output "错误：窗口尺寸无效 ${w}x${h}"
+    exit 2
+}
 
 Write-Output "悬浮窗 = $($r.Left),$($r.Top)  ${w}x${h}"
 Write-Output "屏幕   = $([CurProbe]::GetSystemMetrics(0))x$([CurProbe]::GetSystemMetrics(1))"
 
 # 保存原光标位置，结束时还原——不把用户的鼠标留在别处
 $orig = New-Object CurProbe+POINT
-[void][CurProbe]::GetCursorPos([ref]$orig)
+if (-not [CurProbe]::GetCursorPos([ref]$orig)) {
+    Write-Output '错误：GetCursorPos 失败'
+    exit 2
+}
 
 $points = @()
-if ($X -ne [int]::MinValue) {
+if ($hasX) {
     $points += ,@('指定点', $X, $Y)
 } else {
     $cx = $r.Left + [int]($w / 2)
@@ -117,28 +136,58 @@ if ($X -ne [int]::MinValue) {
 }
 
 Write-Output ''
-foreach ($p in $points) {
-    $name = $p[0]; $px = $p[1]; $py = $p[2]
-    [void][CurProbe]::SetCursorPos($px, $py)
-    Start-Sleep -Milliseconds 220
+$probeFailures = 0
+$resizeHits = 0
+$probed = 0
+try {
+    foreach ($p in $points) {
+        $name = $p[0]; $px = $p[1]; $py = $p[2]
+        if (-not [CurProbe]::SetCursorPos($px, $py)) {
+            Write-Output ("{0,-18} ({1,5},{2,5})  [探测失败] SetCursorPos 被拒绝" -f $name, $px, $py)
+            $probeFailures++
+            continue
+        }
+        Start-Sleep -Milliseconds 220
 
-    $pt = New-Object CurProbe+POINT
-    $pt.X = $px; $pt.Y = $py
-    $under = [CurProbe]::WindowFromPoint($pt)
-    $cls = if ($under -eq [IntPtr]::Zero) { '<无>' } else { [CurProbe]::ClassOf($under) }
+        $pt = New-Object CurProbe+POINT
+        $pt.X = $px; $pt.Y = $py
+        $under = [CurProbe]::WindowFromPoint($pt)
+        $cls = if ($under -eq [IntPtr]::Zero) { '<无>' } else { [CurProbe]::ClassOf($under) }
+        if ($under -eq [IntPtr]::Zero -or [string]::IsNullOrEmpty($cls)) {
+            Write-Output ("{0,-18} ({1,5},{2,5})  [探测失败] WindowFromPoint 无有效窗口" -f $name, $px, $py)
+            $probeFailures++
+            continue
+        }
+        $probed++
 
-    # 该点相对宿主窗口客户区的位置
-    $cp = New-Object CurProbe+POINT
-    $cp.X = $px; $cp.Y = $py
-    [void][CurProbe]::ScreenToClient($hwnd, [ref]$cp)
+        # 该点相对宿主窗口客户区的位置
+        $cp = New-Object CurProbe+POINT
+        $cp.X = $px; $cp.Y = $py
+        [void][CurProbe]::ScreenToClient($hwnd, [ref]$cp)
 
-    $cur = [CurProbe]::CursorNow()
-    $isResize = (Name-Cursor $cur) -like 'IDC_SIZE*'
+        $cur = [CurProbe]::CursorNow()
+        $isResize = (Name-Cursor $cur) -like 'IDC_SIZE*'
+        if ($isResize) { $resizeHits++ }
 
-    Write-Output ("{0,-18} ({1,5},{2,5})  客户区({3,4},{4,4})  归属={5,-26} 指针={6,-14} {7}" -f `
-        $name, $px, $py, $cp.X, $cp.Y, $cls, (Name-Cursor $cur), $(if ($isResize) { '<== 缩放可用' } else { '' }))
+        Write-Output ("{0,-18} ({1,5},{2,5})  客户区({3,4},{4,4})  归属={5,-26} 指针={6,-14} {7}" -f `
+            $name, $px, $py, $cp.X, $cp.Y, $cls, (Name-Cursor $cur), $(if ($isResize) { '<== 缩放指针' } else { '' }))
+    }
+} finally {
+    [void][CurProbe]::SetCursorPos($orig.X, $orig.Y)
+    Write-Output ''
+    Write-Output "光标已还原到 $($orig.X),$($orig.Y)"
 }
 
-[void][CurProbe]::SetCursorPos($orig.X, $orig.Y)
-Write-Output ''
-Write-Output "光标已还原到 $($orig.X),$($orig.Y)"
+Write-Output ("探测完成：成功 $probed / $($points.Count) 点，缩放指针命中 $resizeHits 点")
+if ($probeFailures -gt 0) {
+    Write-Output "探测失败：$probeFailures 个点无法完成机械探测"
+    exit 1
+}
+if ($RequireResize -and $resizeHits -eq 0) {
+    Write-Output '未满足 -RequireResize：没有任何探测点读到 IDC_SIZE* 系统缩放指针'
+    exit 1
+}
+if (-not $RequireResize) {
+    Write-Output '提示：默认不把“无系统缩放指针”当失败；当前前端 IPC 缩放请结合交互测试判断'
+}
+exit 0

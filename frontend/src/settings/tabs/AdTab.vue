@@ -69,6 +69,28 @@ const running = ref(false)
 const remaining = ref(0)
 const currentIndex = ref(-1)
 const adLog = ref<string[]>([])
+/** 在途的启动/停止操作；按钮与状态文案据此显示“进行中”，避免误报成功。 */
+const pending = ref<'start' | 'stop' | null>(null)
+
+/**
+ * 代次：每次 start/stop 意图都会 ++；只有代次仍最新的响应才能改状态。
+ * 典型竞态：开始请求很慢，用户点了停止；旧的开始响应回来时不能把刚停下的
+ * 界面重新改成 running。
+ */
+let opSeq = 0
+/** 状态快照版本：SSE 或成功响应每应用一次 ++；用于丢弃过期的 adStatus 响应。 */
+let statusRevision = 0
+let alive = true
+
+interface AdSnapshot {
+  running: boolean
+  remainingSec: number
+  currentIndex: number
+}
+
+function snapshot(): AdSnapshot {
+  return { running: running.value, remainingSec: remaining.value, currentIndex: currentIndex.value }
+}
 
 function appendLog(text: string): void {
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false })
@@ -89,7 +111,7 @@ function validateCountdown(text: string): string | null {
 // ── 与 Go 状态机的连接 ──
 
 /** 用一份状态快照刷新界面。 */
-function applyStatus(st: AdStatusPayload): void {
+function applyStatus(st: AdSnapshot): void {
   running.value = st.running
   currentIndex.value = st.currentIndex
   remaining.value = st.remainingSec
@@ -100,8 +122,15 @@ function applyStatus(st: AdStatusPayload): void {
  * 首屏要拉，SSE 每次重连后也要拉——重连不会补发断线期间丢过的事件。
  */
 async function refresh(): Promise<void> {
+  const claimOp = opSeq
+  const claimRevision = statusRevision
   try {
-    applyStatus(await api.adStatus())
+    const st = await api.adStatus()
+    // 只接受「发出请求后没有任何更新的操作/SSE 状态」的快照：
+    // 否则旧快照会把刚停止或刚开始的界面改回去。
+    if (!alive || claimOp !== opSeq || claimRevision !== statusRevision || pending.value !== null) return
+    applyStatus(st)
+    statusRevision += 1
   } catch {
     // 广告能力未就绪（后端 s.opts.Ad == nil）时保持默认显示，
     // 不用一个红条去打扰用户：这时候他本来也没法开始发送。
@@ -114,7 +143,12 @@ onMounted(() => {
   offs.push(
     onEvent((env) => {
       if (env.type === 'ad.status') {
+        if (!alive) return
+        // 停止请求在途时，旧的开始事件（或旧状态广播）不能覆盖“正在停止”的
+        // 乐观视图；等停止请求自己的结果（成功响应，或失败后恢复再重拉）。
+        if (pending.value === 'stop') return
         applyStatus(env.payload as AdStatusPayload)
+        statusRevision += 1
       } else if (env.type === 'ad.log') {
         // 时间戳在收到的那一刻打，与 V1 的日志格式一致
         appendLog((env.payload as AdLogPayload).text)
@@ -127,6 +161,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   // 只退订，不动状态机——发送由 Go 侧继续驱动
+  alive = false
+  opSeq += 1
   for (const off of offs) off()
 })
 
@@ -138,6 +174,7 @@ onBeforeUnmount(() => {
  * 拒绝，下面 catch 里照实显示，不会静默什么都不做。
  */
 async function start(): Promise<void> {
+  if (pending.value !== null || running.value) return
   if (!messages.value.some((m) => m.trim())) {
     appendLog('错误: 请至少填写一条广告消息')
     return
@@ -148,29 +185,59 @@ async function start(): Promise<void> {
     return
   }
 
+  const op = ++opSeq
+  pending.value = 'start'
   try {
     // 把屏幕上的内容一起送过去：V1 的 `_ad_start` 直接读 Entry 控件，
     // 「改完不点保存就点开始」用的也是这份内容。只读已保存的配置会静默
     // 发送上一次保存的旧消息——界面显示新文本、发出去的是旧的。
-    applyStatus(await api.adStart(messages.value, countdownText.value))
+    const st = await api.adStart(messages.value, countdownText.value)
+    // 期间用户可能已点停止：这次响应作废。
+    if (!alive || op !== opSeq) return
+    applyStatus(st)
+    statusRevision += 1
+    pending.value = null
     // 「开始发送，间隔 N 分钟」由 Go 侧记进 ad.log 推回来，不在这里重复记
   } catch (e) {
+    if (!alive || op !== opSeq) return
+    pending.value = null
     appendLog(`错误: ${e instanceof ApiError ? e.message : String(e)}`)
   }
 }
 
 /** 暂停。 */
 async function stop(): Promise<void> {
+  // 开始请求还在途时也允许点停止（停止应尽早），所以判断 pending==='start'。
+  if (pending.value === 'stop' || (!running.value && pending.value !== 'start')) return
+  const op = ++opSeq
+  const previous = snapshot()
+  pending.value = 'stop'
+  // 乐观地立刻显示已停：Go 的 Stop 一拿到锁就把 running 置 false 并清空
+  // index/remaining，随后等状态机退出才返回响应。这是“停止应尽早”的反馈。
+  applyStatus({ running: false, currentIndex: -1, remainingSec: 0 })
+  statusRevision += 1
   try {
-    applyStatus(await api.adStop())
+    const st = await api.adStop()
+    if (!alive || op !== opSeq) return
+    applyStatus(st)
+    statusRevision += 1
+    pending.value = null
   } catch (e) {
+    if (!alive || op !== opSeq) return
+    // 失败：恢复点停止前的真实显示，再向后端重拉一次对齐。
+    applyStatus(previous)
+    statusRevision += 1
+    pending.value = null
     appendLog(`错误: ${e instanceof ApiError ? e.message : String(e)}`)
+    void refresh()
   }
 }
 
-const currentLabel = computed(() =>
-  running.value && currentIndex.value >= 0 ? `消息 ${currentIndex.value + 1}` : '（未启动）',
-)
+const currentLabel = computed(() => {
+  if (pending.value === 'stop') return '（正在停止…）'
+  if (pending.value === 'start' && !running.value) return '（正在开始…）'
+  return running.value && currentIndex.value >= 0 ? `消息 ${currentIndex.value + 1}` : '（未启动）'
+})
 
 /** V1 的使用说明原文 */
 const HELP_TEXT = [
@@ -212,9 +279,16 @@ const HELP_TEXT = [
       <h3>BASIC SETTINGS / 基本设置</h3>
 
       <div class="row">
-        <label class="label">Countdown (min) / 倒计时(分钟)</label>
+        <label class="label" for="ad-countdown">Countdown (min) / 倒计时(分钟)</label>
         <div class="control">
-          <input v-model="countdownText" class="input narrow" type="number" min="1" max="1440" />
+          <input
+            id="ad-countdown"
+            v-model="countdownText"
+            class="input narrow"
+            type="number"
+            min="1"
+            max="1440"
+          />
         </div>
       </div>
 
@@ -241,8 +315,9 @@ const HELP_TEXT = [
         <span class="dot" :style="{ color: currentIndex === i ? 'var(--accent)' : DOT_COLORS[i] }">
           {{ currentIndex === i ? '▶' : '●' }}
         </span>
-        <span class="msg-label">消息 {{ i + 1 }}</span>
+        <label class="msg-label" :for="`ad-message-${i}`">消息 {{ i + 1 }}</label>
         <textarea
+          :id="`ad-message-${i}`"
           class="msg-area"
           :class="{ highlighted: currentIndex === i }"
           rows="2"
@@ -254,14 +329,31 @@ const HELP_TEXT = [
 
     <!-- ── 开始 / 暂停 ── -->
     <div class="btn-row">
-      <button class="big start" type="button" :disabled="running" @click="start">▶ 开始</button>
-      <button class="big stop" type="button" :disabled="!running" @click="stop">■ 暂停</button>
+      <!-- 开始请求在途且尚未收到 SSE running 时，也允许点暂停（pending==='start'）。 -->
+      <button
+        class="big start"
+        type="button"
+        :disabled="running || pending !== null"
+        :aria-busy="pending === 'start'"
+        @click="start"
+      >
+        {{ pending === 'start' ? '开始中…' : '▶ 开始' }}
+      </button>
+      <button
+        class="big stop"
+        type="button"
+        :disabled="pending === 'stop' || (!running && pending !== 'start')"
+        :aria-busy="pending === 'stop'"
+        @click="stop"
+      >
+        {{ pending === 'stop' ? '停止中…' : '■ 暂停' }}
+      </button>
     </div>
 
     <!-- ── 发送日志 ── -->
     <section class="card">
       <h3>SEND LOG / 发送日志</h3>
-      <div class="ad-log">
+      <div class="ad-log" role="log" aria-live="polite" aria-label="发送日志">
         <p v-if="adLog.length === 0" class="empty">（暂无记录）</p>
         <div v-for="(l, i) in adLog" :key="i" class="log-line">{{ l }}</div>
       </div>
@@ -317,7 +409,7 @@ const HELP_TEXT = [
 .note {
   margin: 8px 0 0;
   font-size: 12px;
-  color: var(--success, #6a9955);
+  color: var(--ok);
 }
 
 h3 {

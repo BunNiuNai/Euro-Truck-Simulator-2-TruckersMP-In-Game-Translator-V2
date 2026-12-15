@@ -1,23 +1,19 @@
 #!/usr/bin/env python
-"""Translator V2 — 阶段 0 基线探针（翻译管线，离线可测部分）
+"""Translator V2 — V1 翻译管线的离线本地估算探针。
 
-测量 docs/migration-matrix.md 表 5 中**不需要 API Key** 的指标：
+这里输出的是 **Python 本地估算**，不是 V1 真实端到端延迟，也不是 V2 Go
+实现的实测结果：
 
-    B7  本地词典命中率（优先用真实聊天日志，否则用合成语料）
-    B5' 本地词典命中路径的端到端延迟（不含网络）—— 首条翻译延迟的下界
-    B8' LRU 缓存的读取/写入延迟 —— 缓存命中延迟
-    B6' 发出请求前的本地开销（prompt 构造 + payload 序列化）
+* B7：按 ``split_mixed_text → 逐外文片段 _call_api 本地拦截`` 的顺序模拟。
+  已经属于目标语言的片段不送 API；混合消息仅未命中的外文片段计为需 API。
+  字典翻译只用于判断是否拦截，本脚本不会做 LLM 翻译或验证译文质量。
+* B5'：测 V1 本地原语（词典查询、语言检测、混合拆分）以及本地路由决策的
+  耗时；不包含网络、真实 Provider 竞速、队列与界面。
+* B6'：只构造一个请求 payload 并 json.dumps 的本地开销。
+* B8'：固定热点 key 的 LRU get / 连续 eviction put 的本地开销。
 
-这些数字的用途：确认「翻译引擎用哪种语言实现」对端到端延迟的影响量级，
-为架构决策提供实测依据。
-
-用法：
-    python pipeline_probe.py                       # 自动寻找真实日志，否则用合成语料
-    python pipeline_probe.py --corpus my.txt       # 指定语料（每行一条消息）
-    python pipeline_probe.py --iterations 20000    # 提高计时精度
-    python pipeline_probe.py --json out.json       # 同时输出 JSON
-
-注意：本脚本只读取 V1 源码与聊天日志，不修改任何文件。
+输出默认只打印到终端。只有传 ``--out PATH`` 或 ``--write`` 才原子写 JSON。
+脚本只读取 V1 源码与聊天日志；当前脚本自身不会改 V1 或仓库跟踪文件。
 """
 from __future__ import annotations
 
@@ -27,7 +23,9 @@ import json
 import os
 import statistics
 import sys
+import tempfile
 import time
+from collections import Counter
 from datetime import datetime
 
 # 中文控制台在 Windows 上默认用本地代码页，统一改为 UTF-8 避免乱码
@@ -42,6 +40,7 @@ for _stream in (sys.stdout, sys.stderr):
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 V1_DIR = os.path.join(ROOT, "ets2-translator")
+DEFAULT_OUT = os.path.join(HERE, "out", "pipeline-probe-latest.json")
 if not os.path.isdir(V1_DIR):
     sys.exit(f"[错误] 未找到 V1 目录：{V1_DIR}")
 sys.path.insert(0, V1_DIR)
@@ -65,8 +64,8 @@ SYNTHETIC = [
     "cannot connect to server", "connection established", "automatically reconnected",
     # ETS2 词汇
     "truck", "trailer", "convoy", "no collision", "gas station", "toll gate",
-    # 混合语言
-    "你好 where are you", "привет how are you", "sa arkadasim",
+    # 混合语言（目标语言片段保留；外文片段仍逐个经过本地拦截）
+    "你好 where are you", "привет how are you", "sa arkadasim", "你好 wtf", "你好 unknownword",
     # 完整句子（应走 LLM）
     "why did you ram me at the toll gate just now",
     "please stop blocking the road near Duisburg",
@@ -137,16 +136,161 @@ def load_real_corpus(limit=5000):
     return msgs, f"{os.path.basename(files[0])}（{len(msgs)} 条）"
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def _classify_call(text, target_lang, *, short_phrase_fallback=cd.short_phrase_fallback,
+                   should_skip_internal=tr._should_skip_internal,  # noqa: SLF001
+                   is_non_translatable=cd.is_non_translatable):
+    """模拟 V1 Translator._call_api 进入网络前的本地拦截顺序。
+
+    返回 (状态, 需要 API 的文本片段列表)。这只判断本地拦截，不生成 LLM 译文。
+    """
+    # V1 Translator._should_skip 先判非文字，再判已是目标语言。
+    if is_non_translatable(text):
+        return "skip_nontext", []
+    if should_skip_internal(text, target_lang):
+        return "skip_target", []
+    # _call_api 在 _should_skip 之后才查词典（零 API）。
+    if short_phrase_fallback(text):
+        return "local_dict", []
+    return "needs_api", [text]
+
+
+def analyze_message(text, target_lang, *, split_mixed_text=tr.split_mixed_text,
+                    short_phrase_fallback=cd.short_phrase_fallback,
+                    should_skip_internal=tr._should_skip_internal,  # noqa: SLF001
+                    is_non_translatable=cd.is_non_translatable):
+    """模拟一条消息的本地路由：正确拆分 mixed，记录真正需 API 的片段。
+
+    结果中的 state 是本地估算标签，不是 V1/V2 的缓存状态字段：
+      skip_empty / all_target / mixed_local_only / mixed_needs_api /
+      skip_nontext / skip_target / local_dict / needs_api
+    """
+    calls = {"local_dict": 0, "skip_nontext": 0, "skip_target": 0, "needs_api": 0}
+    api_texts = []
+
+    def classify_call(piece):
+        state, need = _classify_call(
+            piece, target_lang,
+            short_phrase_fallback=short_phrase_fallback,
+            should_skip_internal=should_skip_internal,
+            is_non_translatable=is_non_translatable,
+        )
+        calls[state] += 1
+        api_texts.extend(need)
+        return state
+
+    result = {"state": "", "api_segments": 0, "api_texts": [], "calls": calls}
+    if not text or not text.strip():
+        result["state"] = "skip_empty"
+        return result
+    segments = split_mixed_text(text, target_lang)
+    if not segments:
+        result["state"] = "skip_empty"
+        return result
+
+    foreign = [s for s, is_target in segments if not is_target]
+    target_segments = [s for s, is_target in segments if is_target]
+    if not foreign:
+        result["state"] = "all_target"
+        return result
+
+    if not target_segments:
+        # 纯外文：_call_api 拿整段做本地拦截；命中就零 API。
+        result["state"] = classify_call(text)
+        result["api_segments"] = len(api_texts)
+        result["api_texts"] = api_texts
+        return result
+
+    # 混合：只处理非目标语言片段；空白片段不会调用 _call_api。
+    for fseg in foreign:
+        stripped = fseg.strip()
+        if not stripped:
+            continue
+        classify_call(stripped)
+    result["api_texts"] = api_texts
+    result["api_segments"] = len(api_texts)
+    result["state"] = "mixed_needs_api" if api_texts else "mixed_local_only"
+    return result
+
+
+def analyze_corpus(corpus, target_lang):
+    """逐消息估算并聚合；返回 (B7 报告, 所有需要 API 的外文片段)。"""
+    states = Counter()
+    calls = Counter()
+    api_messages = 0
+    api_segments = 0
+    api_texts = []
+    for text in corpus:
+        result = analyze_message(text, target_lang)
+        states[result["state"]] += 1
+        calls.update(result["calls"])
+        if result["api_segments"]:
+            api_messages += 1
+            api_segments += result["api_segments"]
+            api_texts.extend(result["api_texts"])
+        else:
+            # 纯外文 local_dict/skip_nontext/skip_target 也零 API；state 已计入。
+            pass
+    total = len(corpus)
+    if total == 0:
+        raise ValueError("语料为空，无法计算比例")
+    report = {
+        "kind": "python-local-estimate",
+        "note": "按 V1 本地拦截顺序模拟；仅说明需进入 API 的片段，未调用真实 LLM，不代表 V2 Go 实测",
+        "total_messages": total,
+        "zero_api_messages": total - api_messages,
+        "zero_api_rate": round((total - api_messages) / total, 4),
+        "api_required_messages": api_messages,
+        "api_required_rate": round(api_messages / total, 4),
+        "api_required_segments": api_segments,
+        "message_states": dict(sorted(states.items())),
+        "local_calls": dict(sorted(calls.items())),
+    }
+    return report, api_texts
+
+
+def write_report_atomic(path, report):
+    """在同目录写临时文件、fsync 后 os.replace；失败不留半截报告。"""
+    target = os.path.abspath(path)
+    directory = os.path.dirname(target) or "."
+    os.makedirs(directory, exist_ok=True)
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=".pipeline-probe-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是正整数") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return number
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", help="自定义语料文件，每行一条消息")
-    ap.add_argument("--iterations", type=int, default=3000, help="每轮迭代次数")
-    ap.add_argument("--json", help="额外输出 JSON 报告路径")
+    ap.add_argument("--iterations", type=positive_int, default=3000, help="微基准每轮迭代次数（默认 3000）")
+    ap.add_argument("--write", action="store_true", help=f"原子写入默认报告 {DEFAULT_OUT}")
+    ap.add_argument("--out", help="原子写入指定 JSON 路径（隐含写入；不传则不写文件）")
     ap.add_argument("--target-lang", default="zh-CN")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     print()
-    print("=== Translator V2 · 阶段 0 基线探针（翻译管线）===")
+    print("=== Translator V2 · V1 本地管线估算（非端到端，不调用 LLM） ===")
     print(f"  V1 目录 : {V1_DIR}")
     print(f"  Python  : {sys.version.split()[0]}")
     print()
@@ -156,6 +300,9 @@ def main():
         with open(args.corpus, "r", encoding="utf-8", errors="replace") as fh:
             corpus = [ln.strip() for ln in fh if ln.strip()]
         corpus_src = f"文件 {args.corpus}"
+        if not corpus:
+            print("[错误] 自定义语料为空，无法估算。", file=sys.stderr)
+            return 2
     else:
         corpus, corpus_src = load_real_corpus()
         if not corpus:
@@ -166,31 +313,24 @@ def main():
     print(f"       共 {len(corpus)} 条")
     print()
 
-    # ── B7 本地词典命中率 ──
-    hit_dict = hit_nontrans = hit_skip = 0
-    for text in corpus:
-        if cd.short_phrase_fallback(text):
-            hit_dict += 1
-        elif cd.is_non_translatable(text):
-            hit_nontrans += 1
-        elif tr._should_skip_internal(text, args.target_lang):   # noqa: SLF001
-            hit_skip += 1
-    total = len(corpus)
-    local_free = hit_dict + hit_nontrans + hit_skip
-
-    print("[B7] 本地词典命中率")
-    print(f"       第1-3层词典命中       : {hit_dict:>6}  ({hit_dict / total:6.1%})")
-    print(f"       非文字内容跳过        : {hit_nontrans:>6}  ({hit_nontrans / total:6.1%})")
-    print(f"       目标语言已存在跳过    : {hit_skip:>6}  ({hit_skip / total:6.1%})")
-    print(f"       ── 零 API 调用合计   : {local_free:>6}  ({local_free / total:6.1%})")
-    print(f"       需调用 LLM           : {total - local_free:>6}  ({(total - local_free) / total:6.1%})")
+    # ── B7：正确的混合拆分后本地估算 ──
+    b7, api_texts = analyze_corpus(corpus, args.target_lang)
+    total = b7["total_messages"]
+    print("[B7] 本地路由估算（Python 模拟，不是 V2 实测）")
+    print(f"       零 API 消息           : {b7['zero_api_messages']:>6}  ({b7['zero_api_rate']:6.1%})")
+    print(f"       至少一段需 API 的消息 : {b7['api_required_messages']:>6}  ({b7['api_required_rate']:6.1%})")
+    print(f"       真正需 API 的外文片段 : {b7['api_required_segments']:>6}")
+    print(f"       消息路径分布          : {b7['message_states']}")
+    print(f"       外文片段本地分流      : {b7['local_calls']}")
+    print("       注：混合消息只有未命中本地拦截的外文片段进入 API；全本地 mixed 也计零 API。")
     print()
 
     # ── 本地路径延迟 ──
-    dict_items = [t for t in corpus if cd.short_phrase_fallback(t)] or SYNTHETIC[:50]
-    api_items = [t for t in corpus if not cd.short_phrase_fallback(t)] or SYNTHETIC[-10:]
+    dict_items = [t for t in corpus if cd.short_phrase_fallback(t)] or SYNTHETIC[:20]
+    # 用实际需要 API 的片段做语言检测/拆分成本代表；若不存在则退回整条语料。
+    api_items = api_texts[:32] or [t for t in corpus if t.strip()] or ["hello"]
 
-    print(f"[B5'] 本地处理延迟（不含网络，迭代 {args.iterations} 轮）")
+    print(f"[B5'] 本地处理耗时估算（不含网络/Provider 竞速/界面，迭代 {args.iterations} 轮）")
 
     m_dict, _ = timed(cd.short_phrase_fallback, dict_items, args.iterations)
     print(f"       词典查询      均值 {m_dict['mean_us']:>8.1f} us | p95 {m_dict['p95_us']:>8.1f} us")
@@ -198,21 +338,18 @@ def main():
     m_lang, _ = timed(tr.detect_language, api_items, args.iterations)
     print(f"       语言检测      均值 {m_lang['mean_us']:>8.1f} us | p95 {m_lang['p95_us']:>8.1f} us")
 
-    m_split, _ = timed(lambda t: tr.split_mixed_text(t, args.target_lang), api_items, args.iterations)
+    m_split, _ = timed(lambda t: tr.split_mixed_text(t, args.target_lang), corpus, args.iterations)
     print(f"       混合语言拆分  均值 {m_split['mean_us']:>8.1f} us | p95 {m_split['p95_us']:>8.1f} us")
 
     m_prompt, _ = timed(lambda t: tr._receive_system_prompt(args.target_lang), api_items[:1], args.iterations)
     print(f"       prompt 构造   均值 {m_prompt['mean_us']:>8.1f} us | p95 {m_prompt['p95_us']:>8.1f} us")
 
-    # 完整本地路径（词典命中时用户感知到的延迟）
-    def local_path(t):
-        if cd.short_phrase_fallback(t):
-            return
-        tr.detect_language(t)
-        tr.split_mixed_text(t, args.target_lang)
+    def local_routing(text):
+        analyze_message(text, args.target_lang)
 
-    m_full, n_full = timed(local_path, corpus, max(1, args.iterations // 4))
-    print(f"       完整本地路径  均值 {m_full['mean_us']:>8.1f} us | p95 {m_full['p95_us']:>8.1f} us")
+    m_full, n_full = timed(local_routing, corpus, max(1, args.iterations // 4))
+    print(f"       本地路由模拟  均值 {m_full['mean_us']:>8.1f} us | p95 {m_full['p95_us']:>8.1f} us（{n_full} 次）")
+    print("       （只到本地拦截/拆分决策为止；不含真实翻译，不是端到端延迟）")
     print()
 
     # ── B8' LRU 缓存 ──
@@ -239,7 +376,7 @@ def main():
 
     # ── B6' 请求前本地开销 ──
     print("[B6'] 发起 LLM 请求前的本地开销")
-    sample_text = api_items[0] if api_items else "hello"
+    sample_text = api_texts[0] if api_texts else "hello"
 
     def build_payload(_):
         payload = {
@@ -257,51 +394,61 @@ def main():
     print(f"       payload 构造  均值 {m_payload['mean_us']:>8.1f} us | p95 {m_payload['p95_us']:>8.1f} us")
     print()
 
-    # ── 结论：本地处理 vs 网络往返 ──
-    print("=== 架构结论（实测） ===")
+    # ── 有明确假设的占比换算，不是对网络/引擎实现的结论 ──
+    print("=== 假设换算（仅本地路由估算 vs 假设网络时间；不是端到端实测） ===")
     local_us = m_full["mean_us"]
     for api_ms in (200, 500, 2000):
         api_us = api_ms * 1000
         ratio = local_us / (api_us + local_us)
-        print(f"  若 LLM 往返 {api_ms:>5} ms → 本地处理占比 {ratio * 100:8.4f}%"
-              f"  （本地 {local_us:.1f} us / 合计 {api_us + local_us:.0f} us）")
+        print(f"  若 LLM 往返 {api_ms:>5} ms → 本地路由估算占比 {ratio * 100:8.4f}%"
+              f"  （本地 {local_us:.1f} us / 假设合计 {api_us + local_us:.0f} us）")
     print()
-    print("  含义：文字处理环节的耗时比网络往返低 3~5 个数量级。")
-    print("        用哪种语言实现引擎，对用户感知延迟无影响。")
+    print("  注意：上表用假设的固定往返替换真实网络；未测 Provider 重试/竞速、")
+    print("        排队、后处理与界面，也不能据此断言语言实现“无影响”。")
     print()
 
     # ── 报告 ──
     report = {
-        "tool": "Translator V2 pipeline probe",
+        "schemaVersion": 2,
+        "tool": "Translator V2 pipeline probe (V1 local estimate)",
+        "method": "python-local-estimate",
         "measuredAt": datetime.now().isoformat(timespec="seconds"),
         "v1Dir": V1_DIR,
         "python": sys.version.split()[0],
         "corpus": {"source": corpus_src, "size": total},
-        "B7_local_hit_rate": {
-            "dict": hit_dict, "non_translatable": hit_nontrans,
-            "already_target_lang": hit_skip, "total": total,
-            "zero_api_calls": local_free,
-            "zero_api_rate": round(local_free / total, 4),
-        },
+        "caveats": [
+            "B7 与 B5 full-local 是 Python 端本地拦截/路由模拟，不是 V1/V2 端到端实测。",
+            "没有调用 LLM/网络/真实 Provider，也没有验证译文正确性或缓存状态。",
+            "comparison 使用假设的固定 LLM 往返时间，不能推断语言实现或用户感知延迟。",
+        ],
+        "B7_local_estimate": b7,
         "B5_local_latency_us": {
-            "dict_lookup": m_dict, "detect_language": m_lang,
-            "split_mixed": m_split, "prompt_build": m_prompt,
-            "full_local_path": m_full,
+            "dict_lookup_hit_samples": m_dict,
+            "detect_language": m_lang,
+            "split_mixed": m_split,
+            "prompt_build": m_prompt,
+            "local_routing_simulation": m_full,
         },
-        "B8_lru_us": {"get": m_get, "put": m_put},
+        "B8_lru_us": {"get_hot": m_get, "put_with_eviction": m_put},
         "B6_pre_request_us": m_payload,
         "comparison": [
-            {"api_ms": ms, "local_share_pct": round(local_us / (ms * 1000 + local_us) * 100, 6)}
+            {"assumed_api_ms": ms, "local_share_pct": round(local_us / (ms * 1000 + local_us) * 100, 6)}
             for ms in (200, 500, 2000)
         ],
     }
 
-    out = args.json or os.path.join(HERE, "out", "pipeline-probe-latest.json")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, ensure_ascii=False, indent=2)
-    print(f"JSON 报告已写入: {out}")
+    out = None
+    if args.out:
+        out = args.out
+    elif args.write:
+        out = DEFAULT_OUT
+    if out:
+        target = write_report_atomic(out, report)
+        print(f"JSON 报告已原子写入: {target}")
+    else:
+        print("JSON 未写盘（使用 --out PATH 或 --write 才会写报告）")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

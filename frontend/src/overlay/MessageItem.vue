@@ -21,6 +21,7 @@
  */
 import { computed } from 'vue'
 import type { RenderedMessage } from '../api/types'
+import { isErrorMessage, messageBodyText, messageSizes } from '../composables/messageModel'
 
 const props = defineProps<{
   msg: RenderedMessage
@@ -29,13 +30,8 @@ const props = defineProps<{
   fontSize: number
 }>()
 
-/**
- * V1 overlay.py:667 —— 只在 `trans != orig` 的分支里才判断是否为错误，
- * 判据是译文以 "[" 开头（V1 的错误文案全部形如 "[网络错误] …"）。
- */
-const isError = computed(
-  () => props.msg.translated !== props.msg.original && props.msg.translated.startsWith('['),
-)
+/** 后端明确标记的错误优先；缺字段的旧响应才沿用 V1 的 "[" 启发式。 */
+const isError = computed(() => isErrorMessage(props.msg))
 
 /** 第 1 行的左侧文本。语言标签只在开启且非自己消息时显示（V1 overlay.py:653）。 */
 const playerText = computed(() => {
@@ -44,10 +40,9 @@ const playerText = computed(() => {
   return `${lang}${prefix}[${props.msg.speaker}]`
 })
 
-/** 第 2 行的内容：有译文显示译文，否则显示原文（V1 overlay.py:666-670）。 */
-const bodyText = computed(() =>
-  props.msg.translated !== props.msg.original ? props.msg.translated : props.msg.original,
-)
+/** 第 2 行：译文为空时回退原文，不让合法原文被一条空白译文吞掉。 */
+const bodyText = computed(() => messageBodyText(props.msg))
+const hasTranslation = computed(() => props.msg.translated.trim() !== '')
 
 /**
  * 第 3 行（原文）的显示条件，V1 overlay.py:673：
@@ -55,12 +50,19 @@ const bodyText = computed(() =>
  * 错误文案已经在第 2 行显示过了，再显示一遍原文没有意义。
  */
 const showOriginalLine = computed(
-  () => props.showOriginal && props.msg.original !== props.msg.translated && !isError.value,
+  () =>
+    props.showOriginal &&
+    hasTranslation.value &&
+    props.msg.original !== props.msg.translated &&
+    !isError.value,
 )
 
 /** 系统消息的原文行只判 开关 + 不同（V1 overlay.py:646）。 */
 const showSystemOriginal = computed(
-  () => props.showOriginal && props.msg.original !== props.msg.translated,
+  () =>
+    props.showOriginal &&
+    hasTranslation.value &&
+    props.msg.original !== props.msg.translated,
 )
 
 /**
@@ -70,17 +72,8 @@ const showSystemOriginal = computed(
  * 直接把 V1 的数字当 px 用会小掉四分之一——这正是「悬浮窗文字太小」的根因。
  * 所以下面每一档都走 pt→px 换算。
  */
-const sizes = computed(() => {
-  const pt = (n: number) => `${Math.round((n * 4) / 3)}px`
-  const fs = props.fontSize
-  return {
-    player: pt(fs),
-    body: pt(fs),
-    system: pt(Math.max(8, fs - 1)),
-    original: pt(Math.max(8, fs - 2)),
-    timestamp: pt(Math.max(8, fs - 1)),
-  }
-})
+// 非法配置值回退到 12pt；同时保证系统消息的原文行也真正使用 original 那档字号。
+const sizes = computed(() => messageSizes(props.fontSize))
 </script>
 
 <template>
@@ -90,8 +83,14 @@ const sizes = computed(() => {
       <span class="system-name">[System]</span>
       <span class="ts" :style="{ fontSize: sizes.timestamp }">{{ msg.timestamp }}</span>
     </div>
-    <div class="body system selectable">{{ msg.translated }}</div>
-    <div v-if="showSystemOriginal" class="body original selectable">{{ msg.original }}</div>
+    <div class="body system selectable">{{ bodyText }}</div>
+    <div
+      v-if="showSystemOriginal"
+      class="body original selectable"
+      :style="{ fontSize: sizes.original }"
+    >
+      {{ msg.original }}
+    </div>
     <div class="rule" />
   </div>
 
@@ -113,7 +112,20 @@ const sizes = computed(() => {
 
 <style scoped>
 .item {
-  padding: 0 2px;
+  margin-bottom: 6px;
+  padding: 7px 10px 8px;
+  border: 1px solid var(--overlay-panel-border);
+  border-radius: 10px;
+  background: var(--overlay-panel);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  text-shadow: var(--overlay-text-shadow);
+  transition:
+    background var(--motion-fast),
+    border-color var(--motion-fast);
+}
+
+.item:hover {
+  background: var(--overlay-panel-hover);
 }
 
 .head {
@@ -121,12 +133,14 @@ const sizes = computed(() => {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 1px;
 }
 
 .player-name {
   /* V1 PLAYER = HIGHLIGHT #70b8ff */
   color: var(--msg-player);
-  font-weight: bold;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -135,7 +149,8 @@ const sizes = computed(() => {
 .self-name {
   /* V1 SELF_GREEN #4ec9b0 */
   color: var(--msg-self);
-  font-weight: bold;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -152,15 +167,16 @@ const sizes = computed(() => {
 }
 
 .body {
-  /* 译文与原文都缩进 2 个字符（V1 的 "  {text}"） */
-  padding-left: 1em;
+  padding-left: 2px;
   word-break: break-word;
   white-space: pre-wrap;
+  line-height: 1.55;
 }
 
 .translation {
   /* V1 TRANSL #ffd700 */
   color: var(--msg-translation);
+  font-weight: 500;
 }
 
 .error {
@@ -170,6 +186,7 @@ const sizes = computed(() => {
 
 .original {
   color: var(--text-secondary);
+  margin-top: 1px;
 }
 
 .system {
@@ -177,9 +194,7 @@ const sizes = computed(() => {
 }
 
 .rule {
-  /* V1 用 70 个 "─" 字符；这里用 1px 线，视觉等价且不会在窄窗口溢出 */
-  border-top: 1px solid var(--stroke-strong);
-  opacity: 0.35;
-  margin: 4px 0 6px;
+  /* 保留节点供旧样式/结构兼容；每条消息现在是独立柔光卡片，不再靠横线分隔。 */
+  display: none;
 }
 </style>

@@ -14,6 +14,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,28 @@ import (
 // 另外两个返回值是本次实际生效的 Provider label 与模型名。
 type LLMCaller interface {
 	Call(ctx context.Context, text string) (translated, provider, model string, err error)
+}
+
+// CallResult 是携带缓存维度的调用结果。Cacheable=false 表示这次“成功”只是
+// 未配置 Provider 的占位文案，不能当成译文保存。
+type CallResult struct {
+	Translated string
+	Provider   string
+	Model      string
+	Target     string
+	Scope      string
+	Cacheable  bool
+}
+
+// ScopedLLMCaller 是 LLMCaller 的可选扩展；真实 Provider 适配器实现它，
+// 让缓存键涵盖目标语言、启用 Provider、模型与请求配置。
+type ScopedLLMCaller interface {
+	CallScoped(ctx context.Context, text string) (CallResult, error)
+}
+
+// CacheScoper 报告某目标语言下当前请求配置的稳定标识，供查找缓存用。
+type CacheScoper interface {
+	CacheScope(target string) string
 }
 
 // DefaultBatchSeparator 与 V1 translator.py:216 的 BATCH_SEPARATOR 一致。
@@ -120,8 +143,7 @@ func (t *Translator) Translate(ctx context.Context, ev *domain.Event) domain.Ren
 	if msg, done := t.preTranslate(ev); done {
 		return msg
 	}
-	translated, state, provider, model := t.translateOne(ctx, ev.Text)
-	return t.finish(ev, translated, state, provider, model)
+	return t.finish(ev, t.translateOne(ctx, ev.Text))
 }
 
 // preTranslate 处理两类「不进批次」的消息，顺序与 V1 消费循环一致：
@@ -150,7 +172,8 @@ func (t *Translator) preTranslate(ev *domain.Event) (domain.RenderedMessage, boo
 	}
 
 	if t.Cache != nil {
-		if hit, ok := t.Cache.Get(ev.Text); ok {
+		target := t.targetNow()
+		if hit, ok := t.Cache.Get(t.cacheKey(ev.Text, target, t.llmScope(target))); ok {
 			t.mu.Lock()
 			t.stats.Cached++
 			t.mu.Unlock()
@@ -170,40 +193,60 @@ func (t *Translator) preTranslate(ev *domain.Event) (domain.RenderedMessage, boo
 	return domain.RenderedMessage{}, false
 }
 
+type translationResult struct {
+	text, state, provider, model string
+	// target/scope 是产生此结果时的缓存维度；finish 只按这些维度写缓存。
+	target, scope string
+	cacheable     bool
+	failed        bool
+}
+
+func (t *Translator) llmScope(target string) string {
+	if scoped, ok := t.LLM.(CacheScoper); ok && scoped != nil {
+		return scoped.CacheScope(target)
+	}
+	// 自定义 LLMCaller 没有提供维度时，至少隔离实现类型/实例。
+	return fmt.Sprintf("unscoped:%T:%p", t.LLM, t.LLM)
+}
+
+func (t *Translator) cacheKey(text, target, scope string) string {
+	// 长度前缀避免 scope/target/text 的拼接产生歧义。
+	return fmt.Sprintf("%d:%s%d:%s%s", len(scope), scope, len(target), target, text)
+}
+
 // finish 把译文组装成成品消息，并计入统计、写入缓存。
 //
 // 单条路径与批量路径**共用这一处**：两条路都要写缓存、都要计 translated。
 // V1 的 _flush_llm 两个分支各写了一遍同样的代码，于是只有其中一边记得写缓存
 // 时就会出一半消息永远走不到缓存的怪事——这里刻意不重复。
-func (t *Translator) finish(
-	ev *domain.Event, translated, state, provider, model string,
-) domain.RenderedMessage {
-	t.mu.Lock()
-	t.stats.Translated++
-	t.mu.Unlock()
-
-	// 写缓存。**不缓存错误**：V1 会把 "[网络错误] …" 这类文案一起缓存，
-	// 导致网络恢复后同一条消息仍然一直报错（见迁移对照表 D14）。
-	// 批量分支同样受这一条约束。
-	if t.Cache != nil && state != "error" {
-		t.Cache.Put(ev.Text, translated)
+func (t *Translator) finish(ev *domain.Event, res translationResult) domain.RenderedMessage {
+	if !res.failed {
+		t.mu.Lock()
+		t.stats.Translated++
+		t.mu.Unlock()
 	}
 
-	if provider == "" {
-		provider, model = t.lastUsed()
+	// 只缓存完整成功且有真实译文的最终结果。错误、占位文案、混合片段失败、
+	// 批量缺项/分隔符回退原文都不能固化，否则故障恢复后仍会命中失败文本。
+	if t.Cache != nil && res.cacheable && !res.failed {
+		t.Cache.Put(t.cacheKey(ev.Text, res.target, res.scope), res.text)
+	}
+
+	if res.provider == "" && res.state == "llm" {
+		res.provider, res.model = t.lastUsed()
 	}
 	return domain.RenderedMessage{
 		ID:         ev.ID,
 		Speaker:    ev.Speaker,
 		Original:   ev.Text,
-		Translated: translated,
+		Translated: res.text,
 		Lang:       DetectLanguage(ev.Text),
 		Timestamp:  ev.Timestamp,
 		IsSelf:     ev.IsSelf,
 		IsSystem:   ev.IsSystem,
-		CacheState: state,
-		Provider:   provider,
-		Model:      model,
+		CacheState: res.state,
+		Provider:   res.provider,
+		Model:      res.model,
 	}
 }
 
@@ -266,18 +309,19 @@ func (t *Translator) lastUsed() (string, string) {
 // skip_nontext / skip_target / local_dict / llm / error。
 func (t *Translator) translateOne(
 	ctx context.Context, text string,
-) (string, string, string, string) {
+) translationResult {
 	if strings.TrimSpace(text) == "" {
-		return text, "skip_empty", "", ""
+		return translationResult{text: text, state: "skip_empty"}
 	}
 
 	// 目标语言取一次快照：本函数中间可能被 SetTarget 改掉，而分段、判定、
 	// 重组必须用**同一个**目标语言，否则会拼出半新半旧的结果。
 	target := t.targetNow()
+	scope := t.llmScope(target)
 
 	segments := SplitMixedText(text, target)
 	if len(segments) == 0 {
-		return text, "skip_empty", "", ""
+		return translationResult{text: text, state: "skip_empty"}
 	}
 
 	var foreign []Segment
@@ -292,7 +336,7 @@ func (t *Translator) translateOne(
 
 	if len(foreign) == 0 {
 		// 全部已是目标语言——不译（V1 _translate_with_mixed_lang 的纯目标分支）
-		return text, "all_target", "", ""
+		return translationResult{text: text, state: "all_target", target: target, scope: scope}
 	}
 
 	if !hasTarget {
@@ -308,21 +352,32 @@ func (t *Translator) translateOne(
 	// 变成「你好 [网络错误] 世界」这种东西。
 	translations := make(map[string]string, len(foreign))
 	provider, model := "", ""
+	cacheable, failed := true, false
 	for _, fseg := range foreign {
 		stripped := strings.TrimSpace(fseg.Text)
 		if stripped == "" {
 			translations[fseg.Text] = fseg.Text
 			continue
 		}
-		out, state, p, m := t.callAPI(ctx, stripped)
-		if state == "error" {
-			out = fseg.Text // V1 fallback to original
-		} else if p != "" {
-			provider, model = p, m
+		part := t.callAPI(ctx, stripped)
+		if part.state == "error" || part.state == "placeholder" || part.failed {
+			translations[fseg.Text] = fseg.Text // V1 fallback to original
+			cacheable, failed = false, true
+			continue
 		}
-		translations[fseg.Text] = out
+		if part.provider != "" {
+			provider, model = part.provider, part.model
+		}
+		if part.target != target || part.scope != scope {
+			cacheable = false // 翻译期间配置/目标已切走，不用混合快照污染缓存
+		}
+		translations[fseg.Text] = part.text
 	}
-	return ReassembleMixed(segments, translations), "mixed", provider, model
+	return translationResult{
+		text: ReassembleMixed(segments, translations), state: "mixed",
+		provider: provider, model: model, target: target, scope: scope,
+		cacheable: cacheable, failed: failed,
+	}
 }
 
 // callAPI = V1 _call_api（translator.py:601-644）。
@@ -335,27 +390,54 @@ func (t *Translator) translateOne(
 //  5. 出口后处理            —— 仅单条消息，批量请求跳过
 func (t *Translator) callAPI(
 	ctx context.Context, text string,
-) (string, string, string, string) {
+) translationResult {
+	target := t.targetNow()
+	scope := t.llmScope(target)
 	// 1) 跳过：非文字 或 已是目标语言（对应 _should_skip）
 	if t.Dict != nil && dictionary.NonTranslatable(text) {
-		return text, "skip_nontext", "", ""
+		return translationResult{text: text, state: "skip_nontext", target: target, scope: scope}
 	}
-	if ShouldSkip(text, t.targetNow()) {
-		return text, "skip_target", "", ""
+	if ShouldSkip(text, target) {
+		return translationResult{text: text, state: "skip_target", target: target, scope: scope}
 	}
 
 	// 2) 本地词典拦截：俚语/短语直接命中，零 API 调用
 	if t.Dict != nil {
 		if quick, ok := t.Dict.Lookup(text); ok {
-			return quick, "local_dict", "", ""
+			return translationResult{text: quick, state: "local_dict", target: target, scope: scope, cacheable: true}
 		}
 	}
 
-	// 3~4) 真实调用。抽成闭包是为了既能直接调，也能交给 InFlight 合并。
-	call := func(ctx context.Context) (string, error) {
-		out, provider, model, err := t.LLM.Call(ctx, text)
+	// 3~4) 真实调用。元数据随本次调用返回，超时重试与其他并发请求
+	// 不会互相覆盖 Provider/模型/占位标记。
+	type callMeta struct {
+		provider, model, target, scope string
+		cacheable                      bool
+	}
+	call := func(ctx context.Context) (string, callMeta, error) {
+		var out, provider, model, gotScope, gotTarget string
+		cacheable := true
+		var err error
+		if scoped, ok := t.LLM.(ScopedLLMCaller); ok {
+			var r CallResult
+			r, err = scoped.CallScoped(ctx, text)
+			out, provider, model, gotScope, cacheable = r.Translated, r.Provider, r.Model, r.Scope, r.Cacheable
+			gotTarget = r.Target
+		} else {
+			out, provider, model, err = t.LLM.Call(ctx, text)
+		}
 		if err != nil {
-			return "", err
+			return "", callMeta{}, err
+		}
+		if gotScope == "" {
+			gotScope = scope
+		}
+		if gotTarget == "" {
+			gotTarget = target
+		}
+		if !cacheable {
+			// 未配置 Provider 的占位输出不是译文，不覆盖“最近使用”、不缓存。
+			return out, callMeta{target: gotTarget, scope: gotScope}, nil
 		}
 		t.noteUsed(provider, model)
 
@@ -370,21 +452,41 @@ func (t *Translator) callAPI(
 			}
 			out = dictionary.PreserveMentionPrefix(text, out)
 		}
-		return out, nil
+		return out, callMeta{
+			provider: provider, model: model, target: gotTarget, scope: gotScope, cacheable: true,
+		}, nil
 	}
 
 	var out string
 	var err error
+	var meta callMeta
+	shared := false
 	if t.InFlight != nil {
-		// 合并命中时返回的是**别人刚翻好的**结果，provider 只能取全局最近值——
-		// V1 记日志用的 `_last_provider` 也是这个语义（translator.py:439-445）。
-		out, _, err = t.InFlight.Do(ctx, text, inFlightWait, call)
+		var raw any
+		out, raw, shared, err = t.InFlight.DoValue(
+			ctx, t.cacheKey(text, target, scope), inFlightWait,
+			func(ctx context.Context) (string, any, error) {
+				s, m, err := call(ctx)
+				return s, m, err
+			},
+		)
+		if err == nil {
+			meta, _ = raw.(callMeta)
+		}
 	} else {
-		out, err = call(ctx)
+		out, meta, err = call(ctx)
 	}
 	if err != nil {
-		return err.Error(), "error", "", ""
+		return translationResult{text: err.Error(), state: "error", target: target, scope: scope, failed: true}
 	}
-	provider, model := t.lastUsed()
-	return out, "llm", provider, model
+	if !meta.cacheable {
+		return translationResult{
+			text: out, state: "placeholder", target: meta.target, scope: meta.scope,
+			cacheable: false, failed: true,
+		}
+	}
+	return translationResult{
+		text: out, state: "llm", provider: meta.provider, model: meta.model,
+		target: meta.target, scope: meta.scope, cacheable: !shared,
+	}
 }

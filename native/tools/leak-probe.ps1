@@ -17,6 +17,9 @@
 #   kill       Stop-Process -Force（强杀，只用于观察，不是要求修的场景）
 #   disconnect 直接关掉管道客户端、native 继续活着（Go 崩溃时的真实形态）
 #
+# 退出码：0 = 前置观察有效且（正常退出/强杀/强制收尾后的）WebView2 已回收；
+#         1 = 探针断言失败；2 = 已有 native 进程；3 = HTTP 探针端口占用。
+#
 # ⚠️ 进程归属判定：WebView2 会把宿主 exe 名与 user data 目录写进子进程命令行，
 #    所以必须按 `--webview-exe-name=translator_native.exe` /
 #    `ETS2 Translator V2\WebView2` 过滤。**不能**只数 msedgewebview2.exe 总数——
@@ -273,6 +276,7 @@ if ($running.Count -gt 0) {
     Write-Warning "已有 translator_native 在跑（PID $($running.Id -join ',')），单实例互斥体会让本次启动直接退出。"
     exit 2
 }
+$failures = @()
 
 Write-Host '--- T0：启动前 ---'
 $t0 = Show-Snapshot 'T0'
@@ -308,6 +312,12 @@ if (-not $NoServer) {
 
 Write-Host '--- T1：窗口建好之后 ---'
 $t1 = Show-Snapshot 'T1'
+if ($t1.OursBrowsers -eq 0) {
+    $failures += 'T1 未观察到本程序的 WebView2 浏览器进程，前置观察无效'
+}
+if (-not $NoServer -and [ProbeServer]::Subscribers -le 0) {
+    $failures += 'T1 没有 SSE 订阅者，页面未加载/未连上探针'
+}
 
 Write-Host "--- 走退出路径：$Mode ---"
 switch ($Mode) {
@@ -361,27 +371,48 @@ if (-not $NoServer) {
 Write-Host ''
 Write-Host '=== 结论 ==='
 Write-Host ("  T0 本程序子进程 {0} → T1 {1} → T2 {2}" -f $t0.Ours, $t1.Ours, $t2.Ours)
-if ($t2.Ours -eq 0) {
-    Write-Host '  ✓ 退出后本程序的 WebView2 子进程已回收干净'
-} else {
-    Write-Host ("  ✗ 退出后仍有 {0} 个残留（PID {1}）" -f $t2.Ours, $t2.OursPids)
+if ($t0.Ours -gt 0) {
+    $failures += "T0 已有 $($t0.Ours) 个归为本程序的 WebView2 进程，无法干净判定"
 }
 
-# 收尾：强杀模式下 native 已死，shutdown 模式下应已自退；
-# disconnect / reconnect 模式下 native 还在（这正是要观察的），但探针结束时
-# 要收掉它，免得留下下一轮跑不起来的单实例互斥体。
+$judge = $t2
+$judgeName = 'T2'
 if ($Mode -eq 'disconnect' -or $Mode -eq 'reconnect') {
-    Write-Host "  （$Mode 模式：现在收掉仍在运行的 native）"
+    Write-Host ("  {0} 模式在 T2 故意保留 native（{1}）；T2 的 {2} 个 WebView2 不是退出回收失败" -f `
+        $Mode, $(if ($alive) { "存活 PID=$($proc.Id)" } else { '却已退出' }), $t2.Ours)
+    if (-not $alive) { $failures += "$Mode 模式下 native 在 T2 前意外退出" }
+
+    # disconnect / reconnect 的 T2 只验证重连期间 native 仍活着；回收结论看强制收尾。
+    Write-Host "  （$Mode 模式：现在收掉仍在运行的 native，再判定强制收尾后的回收）"
     Get-Process -Id $proc.Id -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 3
-    Show-Snapshot '收尾' | Out-Null
+    $judge = Show-Snapshot '收尾'
+    $judgeName = '强制收尾'
+    if ($judge.Ours -gt 0) {
+        $failures += "$judgeName 后仍有 $($judge.Ours) 个 WebView2 残留（PID $($judge.OursPids)）"
+    }
+} else {
+    if ($t2.Ours -gt 0) {
+        $failures += "T2 后仍有 $($t2.Ours) 个 WebView2 残留（PID $($t2.OursPids)）"
+    }
+    if ($alive) {
+        $failures += "T2 时 native 仍在运行（PID=$($proc.Id)），退出路径未生效"
+    }
+}
+if (-not $NoServer -and [ProbeServer]::Subscribers -gt 0) {
+    $failures += "$judgeName 时仍有 $([ProbeServer]::Subscribers) 个 SSE 订阅者，WebView 连接未断开"
+}
+if ($judge.Ours -eq 0) {
+    Write-Host "  ✓ $judgeName 快照中本程序 WebView2 子进程为 0"
+} else {
+    Write-Host ("  ✗ $judgeName 仍有 {0} 个残留（PID {1}）" -f $judge.Ours, $judge.OursPids)
 }
 
-# 精确归零时刻：T2 只是「退出后 N 秒时点」的快照，说不出到底多久收干净。
-# 每 250ms 数一次（Get-CimInstance 单次约 0.1~0.2s，所以分辨率是 ±0.3s 上下），
-# 用它把「系统自己回收」和「显式等待后回收」的耗时摆在一起比。
+# 归零观察：这是 T2（或强制收尾）之后额外轮询，不是从退出瞬间开始计时。
+# Get-CimInstance 单次约 0.1~0.2s，固定等待、探针执行和轮询开销都没有计入零时刻；
+# 因此下面的数只能当作上界/观察点，不能宣称为「退出后精确耗时」。
 if ($TailPollSeconds -gt 0) {
-    Write-Host ("--- 精确归零时刻（每 250ms 数一次，最多 {0}s）---" -f $TailPollSeconds)
+    Write-Host ("--- {0} 后的额外归零轮询（每 250ms 数一次，最多 {1}s；不是从退出时开始计时）---" -f $judgeName, $TailPollSeconds)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $zeroAt = -1.0
     while ($sw.Elapsed.TotalSeconds -lt $TailPollSeconds) {
@@ -392,10 +423,22 @@ if ($TailPollSeconds -gt 0) {
         Start-Sleep -Milliseconds 250
     }
     if ($zeroAt -ge 0) {
-        Write-Host ("  本程序子进程数归零于退出后 {0} 秒（含轮询分辨率 ±0.3s）" -f $zeroAt)
+        $upper = $AfterSeconds + $(if ($Mode -eq 'disconnect' -or $Mode -eq 'reconnect') { 3 } else { 0 }) + $zeroAt
+        Write-Host ("  {0} 后约 {1} 秒的轮询点首次读到 0；相对退出时刻只能给上界：至多约 {2} 秒（未计 CIM 单次耗时）" -f $judgeName, $zeroAt, $upper)
     } else {
-        Write-Host ("  到 {0}s 仍有残留" -f $TailPollSeconds)
+        Write-Host ("  {0} 后额外轮询 {1}s 仍未观察到归零；不声称已回收" -f $judgeName, $TailPollSeconds)
+        $failures += "$judgeName 后额外轮询 ${TailPollSeconds}s 仍未归零"
     }
 }
 
 if (-not $NoServer) { [ProbeServer]::Stop() }
+
+if ($failures.Count -gt 0) {
+    Write-Host ''
+    Write-Host "=== 断言失败（$($failures.Count) 项）==="
+    foreach ($reason in $failures) { Write-Host "  - $reason" }
+    exit 1
+}
+Write-Host ''
+Write-Host '探针断言全部通过'
+exit 0

@@ -5,6 +5,8 @@
 //      ——任何环境都能跑
 //   2. 真实窗口测试——需要交互式桌面会话；没有会话时明确跳过而不是假装通过
 #include "../src/window.hpp"
+#include "../src/webview.hpp"
+#include "../src/webview_lifecycle.hpp"
 #include "../include/translator_native.h"  // TN_EXIT_* 退出码
 
 #include <windows.h>
@@ -511,6 +513,55 @@ void testBlurReappliedAfterHideShow() {
     win.destroy();
 }
 
+// ── WebView2 显隐/异步生命周期的纯逻辑 ──
+
+void testWebViewAsyncTokens() {
+    tn::WebViewAsyncToken gate;
+    const auto first = gate.begin();
+    check(gate.pending(), "begin 后应有在途代次");
+    check(gate.current(first), "当前代次应被接受");
+    check(gate.finish(first), "当前代次第一次完成应成功");
+    check(!gate.pending(), "完成最后一代后在途标记应清掉");
+    check(!gate.finish(first), "同一完成回调重复投递不得再次完成");
+
+    const auto second = gate.begin();
+    check(second != first, "新一轮 begin 应得到新代次");
+    gate.cancel();
+    check(!gate.current(second), "cancel 后旧回调不得再被接受");
+    check(!gate.finish(second), "cancel 后旧 finish 不得清掉新状态");
+    check(!gate.pending(), "cancel 后在途标记应为空");
+
+    // 关键 UAF/竞态场景：旧创建尚未回来时重新 attach/重建，新代次先完成；
+    // 旧回调之后才从消息泵到达，必须被拒绝且不能误伤新代次。
+    const auto oldCreate = gate.begin();
+    const auto newCreate = gate.begin();
+    check(!gate.current(oldCreate), "被新 begin 覆盖的旧代次应失效");
+    check(gate.finish(newCreate), "新代次应先正常完成");
+    check(!gate.finish(oldCreate), "迟到的旧完成不得再次完成/覆盖新状态");
+    check(!gate.current(oldCreate), "迟到的旧完成仍不得被当成当前代次");
+}
+
+void testWebViewVisibilityCoordination() {
+    using tn::webViewShouldBeVisible;
+    check(!webViewShouldBeVisible(false, false), "未请求显示且宿主隐藏 → 控制器隐藏");
+    check(!webViewShouldBeVisible(false, true), "已显式 hide 时即使宿主可见也不得偷显页面");
+    check(!webViewShouldBeVisible(true, false), "请求显示但宿主仍隐藏 → 控制器保持隐藏");
+    check(webViewShouldBeVisible(true, true), "请求显示且宿主真实可见 → 控制器才可见");
+
+    // 宿主/显隐请求的状态协调：hide → show（热键 focus 路径）→ close/recreate。
+    tn::WebViewHost host;
+    check(host.desiredVisible(), "新 host 默认应请求显示，controller 晚到时会按宿主状态协调");
+    host.hide();
+    check(!host.desiredVisible(), "hide 应记住隐藏请求");
+    check(!host.ready(), "尚未 attach 时不应假装 ready");
+    host.show();
+    check(host.desiredVisible(), "show/focus 应恢复显示请求");
+    host.hide();
+    host.close();
+    check(host.desiredVisible(), "close 后重建的新绑定应重新从可见请求开始");
+    check(!host.ready() && !host.attaching(), "close 应清掉 ready/attaching");
+}
+
 // ── 启动路径上的单实例保护（缺陷 5 的回归）──
 
 // 拉起一个 translator_native.exe，stdout/stderr 重定向到 outPath。
@@ -704,6 +755,8 @@ int main() {
     testOverlayCloseHides();
     testFramedCloseStillDestroys();
     testBlurReappliedAfterHideShow();
+    testWebViewAsyncTokens();
+    testWebViewVisibilityCoordination();
     testSingleInstanceOnLaunchPath();
 
     std::printf("通过 %d 项，失败 %d 项，跳过 %d 项\n", g_passed, g_failed, g_skipped);

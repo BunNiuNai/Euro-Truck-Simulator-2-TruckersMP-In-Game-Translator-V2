@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/logger"
 )
@@ -58,7 +59,11 @@ type NativeOps interface {
 type Options struct {
 	// Translate 把中文译成要发出去的英文（V1 的 translate_for_send）。
 	Translate func(text string) (string, error)
-	Native    NativeOps
+	// TargetLanguage 动态返回发送目标语言。传函数而不是字符串，
+	// 这样设置页热更新 send_target_language 后，已在途的发送器无需重建。
+	// nil 时使用默认值 en。
+	TargetLanguage func() string
+	Native         NativeOps
 	// Confirm 判断这条文本有没有在聊天日志里出现（见 ChatLogConfirmer）。
 	Confirm func(text string) bool
 	Log     *logger.Logger
@@ -112,10 +117,14 @@ func (s *Sender) Send(ctx context.Context, chinese string) Outcome {
 		return out
 	}
 	out.English = english
+	target := "en"
+	if s.opt.TargetLanguage != nil {
+		target = s.opt.TargetLanguage()
+	}
 
-	// 校验不过就**绝不发送**：译文为空、与原文相同、或仍然大部分是中文
-	// （说明模型没真的翻），发出去只会让队友看到一串中文。
-	if !Validate(chinese, english) {
+	// 校验不过就**绝不发送**。校验随发送目标变化：中文目标是正常结果，
+	// 日语/韩语/俄语要核对目标文字，拉丁目标仍要防止模型把中文原样回显。
+	if !ValidateForTarget(chinese, english, target) {
 		out.Result = ResultFailTranslate
 		out.Message = "翻译无效，未发送"
 		return out
@@ -189,20 +198,127 @@ func (s *Sender) logError(tag, msg string) {
 	}
 }
 
-// Validate 判断译文能不能发出去。三条规则照抄 V1 `compose_sender.py:57-71`：
-//   - 译文不能为空
-//   - 译文不能和原文一模一样（说明压根没翻）
-//   - 译文中 CJK 字符不能超过 30%（说明还是中文）
+// Validate 保留旧的“中文 → 英文”校验入口，新代码应使用 ValidateForTarget。
 func Validate(chinese, english string) bool {
-	eng := strings.TrimSpace(english)
-	chn := strings.TrimSpace(chinese)
-	if eng == "" {
+	return ValidateForTarget(chinese, english, "en")
+}
+
+// ValidateForTarget 判断译文在给定目标语言下是否可以发送。
+//
+// 除了非空与漏翻保护，还要允许“已经是目标语言”的输入原样发送：
+//   - 译入中文时可以包含汉字（旧逻辑会把正常中文译文全部拒绝）；
+//   - 译入日语要求输出含假名，不能把中文原文冒充日语译文；
+//   - 韩语、俄语分别要求韩文、西里尔字母；
+//   - 拉丁语系目标仍拒绝“大部分是汉字”的回显，并要求含拉丁字母；
+//   - 与原文相同仅在原文没有字母（纯数字/表情）或已经是目标文字时放行。
+//
+// 这里只做保守的文字系统校验，不把专有名词/短句的语种判断写死。
+func ValidateForTarget(source, translated, target string) bool {
+	src := strings.TrimSpace(source)
+	out := strings.TrimSpace(translated)
+	if out == "" {
 		return false
 	}
-	if eng == chn {
+	code := normalizeTargetCode(target)
+	if code == "" {
 		return false
 	}
-	return !mostlyChinese(eng)
+
+	if strings.EqualFold(out, src) {
+		if !containsLetter(src) {
+			// 纯数字、标点、表情无需翻译；若翻译器原样放行不应误判为失败。
+			return true
+		}
+		switch code {
+		case "zh", "zh-cn", "zh-sg", "zh-hans",
+			"zh-tw", "zh-hk", "zh-hant":
+			return containsHan(src)
+		case "ja":
+			return containsKana(src)
+		case "ko":
+			return containsHangul(src)
+		case "ru":
+			return containsCyrillic(src)
+		case "en", "de", "fr", "es", "pt", "it":
+			return !mostlyChinese(src) && containsLatin(src)
+		default:
+			return false
+		}
+	}
+
+	switch code {
+	case "zh", "zh-cn", "zh-sg", "zh-hans", "zh-tw", "zh-hk", "zh-hant":
+		return containsHan(out)
+	case "ja":
+		return containsKana(out)
+	case "ko":
+		return containsHangul(out)
+	case "ru":
+		return containsCyrillic(out)
+	case "en", "de", "fr", "es", "pt", "it":
+		return containsLatin(out) && !mostlyChinese(out)
+	default:
+		return false
+	}
+}
+
+func normalizeTargetCode(target string) string {
+	code := strings.ToLower(strings.TrimSpace(target))
+	return strings.ReplaceAll(code, "_", "-")
+}
+
+func containsLetter(text string) bool {
+	for _, r := range text {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHan(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsKana(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHangul(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsCyrillic(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Cyrillic, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsLatin(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Latin, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // mostlyChinese 判断文本里 CJK 字符是否超过 30%。

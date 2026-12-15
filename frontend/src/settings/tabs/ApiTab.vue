@@ -21,21 +21,44 @@
  * 曾经有过一套「不回显 + `__UNCHANGED__` 哨兵」，已整套删除；删除原因见
  * backend/internal/api/api.go 的 handleConfig 说明。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, ApiError } from '../../api/client'
 import type { Provider } from '../../api/types'
 import { currentConfig, patchConfig } from '../../composables/useConfig'
 import { LANGUAGES, labelOf } from '../../constants/languages'
 import Field from '../components/Field.vue'
 import PresetDialog from '../dialogs/PresetDialog.vue'
+import {
+  createProviderKeyRegistry,
+  isActiveModelRequest,
+  modelRequestSignature,
+  pruneStaleModelRequests,
+  type KeyedProvider,
+  type ModelRequestTicket,
+} from '../providerIdentity'
 
+/**
+ * 卡片身份与数组下标解耦：编辑字段会新建对象但保留 Symbol key，
+ * 删除/重载产生的新对象则拿到新 key，旧请求的迟到结果会被丢弃。
+ */
+const providerKeys = createProviderKeyRegistry()
+let alive = true
 
-const providers = computed<Provider[]>(() => currentConfig()?.llm_providers ?? [])
+function keyOf(p: Provider): number {
+  return providerKeys.peek(p) ?? -1
+}
+
+const providers = computed<KeyedProvider[]>(() => {
+  const list = currentConfig()?.llm_providers ?? []
+  for (const p of list) providerKeys.ensure(p)
+  return list as KeyedProvider[]
+})
 const cfg = computed(() => currentConfig())
 
 const presetOpen = ref(false)
 const testStatus = ref('')
 const testing = ref(false)
+const testOk = ref<boolean | null>(null)
 
 /**
  * 该 Provider 是否已配置密钥。
@@ -55,8 +78,11 @@ function setProviders(list: Provider[]): void {
   patchConfig({ llm_providers: list })
 }
 
-function updateAt(i: number, patch: Partial<Provider>): void {
-  setProviders(providers.value.map((p, idx) => (idx === i ? { ...p, ...patch } : p)))
+/** 按稳定 key 更新：即使期间发生重排，也只会写回原 Provider。 */
+function updateProvider(p: Provider, patch: Partial<Provider>): void {
+  const key = keyOf(p)
+  if (key < 0) return
+  setProviders(providers.value.map((q) => (keyOf(q) === key ? { ...q, ...patch } : q)))
 }
 
 // ── 增删排序（对应 V1 _add_provider / _remove_provider / _move_provider）──
@@ -88,7 +114,17 @@ function addProvider(): void {
 }
 
 function removeProvider(i: number): void {
-  clearModelPanels()
+  const removed = providers.value[i]
+  if (!removed) return
+  const key = keyOf(removed)
+  if (key >= 0) {
+    modelRequests.delete(key)
+    if (key in modelState.value) {
+      const next = { ...modelState.value }
+      delete next[key]
+      modelState.value = next
+    }
+  }
   setProviders(providers.value.filter((_, idx) => idx !== i))
 }
 
@@ -97,7 +133,6 @@ function moveProvider(i: number, dir: -1 | 1): void {
   const list = [...providers.value]
   const j = i + dir
   if (j < 0 || j >= list.length) return
-  clearModelPanels()
   ;[list[i], list[j]] = [list[j], list[i]]
   setProviders(list)
 }
@@ -160,23 +195,49 @@ const EMPTY_MODELS_STATE: ModelsState = {
   latencyMs: 0,
 }
 
-/**
- * 按**卡片下标**存状态，与上面的 keyDraft 同一套索引方式。
- * 卡片是 v-for 出来的，script 里没有「每张卡片」这个作用域，只能这样存。
- */
+/** 按 Provider 的稳定身份（而非下标）存模型面板状态。 */
 const modelState = ref<Record<number, ModelsState>>({})
 
-function stateOf(i: number): ModelsState {
-  return modelState.value[i] ?? EMPTY_MODELS_STATE
+/**
+ * 每个 Provider 身份最近一次拉取请求的请求号与字段签名。
+ * 不仅防止旧请求覆盖新请求，也防止编辑 endpoint / 密钥 / 协议后旧请求的
+ * 结果写回当前编辑态。请求完成后保留登记，直到字段变更或面板关闭。
+ */
+const modelRequests = new Map<number, ModelRequestTicket>()
+let modelRequestSeq = 0
+
+function stateOf(p: Provider): ModelsState {
+  const key = keyOf(p)
+  return key >= 0 ? modelState.value[key] ?? EMPTY_MODELS_STATE : EMPTY_MODELS_STATE
 }
 
-function modelsOf(i: number): string[] {
-  return stateOf(i).models ?? []
+function modelsOf(p: Provider): string[] {
+  return stateOf(p).models ?? []
 }
 
 /** 整体换一份新 Record：就地改外层对象不一定被 Vue 埋到，漏一次就是「点了按钮界面不动」 */
-function setState(i: number, next: ModelsState): void {
-  modelState.value = { ...modelState.value, [i]: next }
+function setState(p: Provider, next: ModelsState): void {
+  if (!alive) return
+  const key = keyOf(p)
+  if (key < 0) return
+  modelState.value = { ...modelState.value, [key]: next }
+}
+
+/**
+ * 结果是否仍属于“同一个 Provider 身份 + 最近一次请求 + 仍在列表中”，
+ * 且界面上的 endpoint / API key / api_format 等仍与发起请求时一致。
+ */
+function isCurrentModelRequest(p: Provider, requestId: number, signature: string): boolean {
+  if (!alive) return false
+  const key = keyOf(p)
+  if (key < 0) return false
+  return isActiveModelRequest({
+    alive,
+    listed: providers.value.some((q) => keyOf(q) === key),
+    requestId,
+    signature,
+    active: modelRequests.get(key),
+  })
 }
 
 /**
@@ -186,8 +247,8 @@ function setState(i: number, next: ModelsState): void {
  * 但「后端整个没响应」时原因完全不同——那时候提示「检查 Endpoint」会把用户
  * 引到错误的方向去查（真实原因是本地 Go 没起来，去改远程地址只会更糟）。
  */
-function failSummary(i: number): string {
-  return stateOf(i).fail === 'transport'
+function failSummary(p: Provider): string {
+  return stateOf(p).fail === 'transport'
     ? '没能从本地服务拿到结果：后端可能没在运行，或返回了异常响应。'
     : '拉取模型列表失败，请检查 Endpoint 与 API Key 是否正确。'
 }
@@ -199,19 +260,23 @@ function failSummary(i: number): string {
  * 拉一份——用户可能刚改完 endpoint 还没保存，用界面上这份才符合直觉。
  * 密钥同理：界面里就是真实密钥，前端不做任何特殊处理。
  */
-async function fetchModelsFor(i: number): Promise<void> {
-  const p = providers.value[i]
+async function fetchModelsFor(p: Provider): Promise<void> {
+  const key = keyOf(p)
   // loading 是「避免连点」的第二道保险，第一道是按钮上的 :disabled
-  if (!p || stateOf(i).loading) return
+  if (key < 0 || stateOf(p).loading) return
+  const signature = modelRequestSignature(p)
+  const requestId = ++modelRequestSeq
+  modelRequests.set(key, { requestId, signature })
 
   // ⚠️ 这里只重置**本面板**的状态，绝不碰 p.model：拉取失败时用户已经手敲好的
   // 模型名必须原样留着，否则一次网络抖动就把他填好的东西悄悄抹掉了。
-  setState(i, { loading: true, open: true, models: null, fail: '', detail: '', latencyMs: 0 })
+  setState(p, { loading: true, open: true, models: null, fail: '', detail: '', latencyMs: 0 })
 
   try {
     const r = await api.fetchModels(p)
+    if (!isCurrentModelRequest(p, requestId, signature)) return
     if (r.success) {
-      setState(i, {
+      setState(p, {
         loading: false,
         open: true,
         // 后端保证是数组，这里再兜一次底：真拿到 null 时下面的 v-for 会直接抛
@@ -223,7 +288,7 @@ async function fetchModelsFor(i: number): Promise<void> {
     } else {
       // success:false 是**业务失败**，不是异常——只写 try/catch 会把每一次
       // 失败都当成功。error 原文不进主提示，只作为技术细节（见文件头说明）。
-      setState(i, {
+      setState(p, {
         loading: false,
         open: true,
         models: null,
@@ -233,9 +298,10 @@ async function fetchModelsFor(i: number): Promise<void> {
       })
     }
   } catch (e) {
+    if (!isCurrentModelRequest(p, requestId, signature)) return
     // 走这里的是传输层 / 信封层失败（ApiError）：后端没起、超时、响应不是 JSON。
     // 与上面那条分支分开，因为给用户的下一步动作完全不同。
-    setState(i, {
+    setState(p, {
       loading: false,
       open: true,
       models: null,
@@ -247,31 +313,52 @@ async function fetchModelsFor(i: number): Promise<void> {
 }
 
 /** 选中一个模型 → 写回该 Provider 的 model 并收起面板 */
-function pickModel(i: number, model: string): void {
+function pickModel(p: Provider, model: string): void {
   // 复用 updateAt：它经 patchConfig 走，会顺手把 llm_providers 标成脏字段，
   // 底部「有未保存的改动」才会亮起来。绕过它直接改就是一次静默丢失。
-  updateAt(i, { model })
-  closeModelPanel(i)
+  updateProvider(p, { model })
+  closeModelPanel(p)
 }
 
-function closeModelPanel(i: number): void {
-  setState(i, { ...stateOf(i), open: false })
+function closeModelPanel(p: Provider): void {
+  const key = keyOf(p)
+  // 收起面板即取消在途拉取：旧请求回来后不得再把面板重新撑开或留下 loading。
+  if (key >= 0) modelRequests.delete(key)
+  setState(p, { ...stateOf(p), loading: false, open: false })
+}
+
+function liveModelSignatures(): Map<number, string> {
+  return new Map(providers.value.map((p) => [keyOf(p), modelRequestSignature(p)] as const))
 }
 
 /**
- * 清掉**所有**卡片的模型面板状态。
- *
- * ⚠️ 删除 / 上下移 Provider 时必须先调它：modelState 是按**卡片下标**存的，
- * 而这个文件里唯一按下标存的东西就是它自己（keyDraft 同病，只是危害小得多）。
- * 删掉第 1 张卡片后，原来第 2 张的状态会「落」到新的第 1 张上——面板会在
- * 另一个 Provider 底下继续显示上一个 Provider 的模型列表，用户点一下就把
- * 模型 id 写进了**另一个** Provider 的 model 字段。这种错配比状态丢失难查得多，
- * 所以宁可让面板收起重来。
+ * 列表/字段变化时失效旧请求：
+ * - 删除、重载：只保留仍在列表中的身份与状态；
+ * - 编辑 endpoint / API key / api_format / timeout：保留同一条目，但清掉该
+ *   Provider 的模型面板状态（包括 loading），并作废在途请求结果；
+ * - 编辑 label / model / enabled 等不影响请求的字段：面板与请求保持不动；
+ * - 仅重排：身份和签名集合都没变，什么都不清。
  */
-function clearModelPanels(): void {
-  if (Object.keys(modelState.value).length === 0) return
-  modelState.value = {}
-}
+watch(
+  () => providers.value.map((p) => `${keyOf(p)}:${modelRequestSignature(p)}`),
+  () => {
+    const signatures = liveModelSignatures()
+    const staleKeys = new Set(
+      pruneStaleModelRequests(modelRequests, (key) => signatures.get(key)),
+    )
+    for (const rawKey of Object.keys(modelState.value)) {
+      const key = Number(rawKey)
+      if (!signatures.has(key)) staleKeys.add(key)
+    }
+    if (staleKeys.size === 0) return
+    const next: Record<number, ModelsState> = {}
+    for (const [rawKey, state] of Object.entries(modelState.value)) {
+      const key = Number(rawKey)
+      if (!staleKeys.has(key)) next[key] = state
+    }
+    modelState.value = next
+  },
+)
 
 // ── 测试所有（对应 V1 _test_all_providers）──
 
@@ -279,9 +366,38 @@ function clearModelPanels(): void {
  * V1 的行为：**只测启用的** Provider，结果逐行列出，全部通过才算成功。
  * 测试期间禁用按钮。
  */
+let testSeq = 0
+
+/** 影响测试结果归属的字段快照（不包含主题等无关配置）。 */
+function providersSignature(): string {
+  return providers.value
+    .map(
+      (p) =>
+        `${keyOf(p)}:${JSON.stringify([p.id, p.label, p.endpoint, p.api_key, p.model, p.enabled, p.api_format])}`,
+    )
+    .join('|')
+}
+
+function invalidateTestFeedback(): void {
+  testSeq += 1
+  testing.value = false
+  testStatus.value = ''
+  testOk.value = null
+}
+
+// 编辑/重排/删除/新增/重载后，旧测试结果不再对应当前配置：立即清空，
+// 正在进行的测试也因代数变化而作废（其结果不得再写回）。
+watch(providersSignature, invalidateTestFeedback)
+
 async function testAll(): Promise<void> {
+  if (testing.value) return
+  const signature = providersSignature()
+  const runId = ++testSeq
   testing.value = true
   testStatus.value = '正在测试…'
+  testOk.value = null
+  const currentRun = (): boolean =>
+    alive && runId === testSeq && signature === providersSignature()
   try {
     const enabled = providers.value.filter((p) => p.enabled)
     if (enabled.length === 0) {
@@ -293,21 +409,27 @@ async function testAll(): Promise<void> {
     for (const p of enabled) {
       try {
         const r = await api.testProvider(p)
+        if (!currentRun()) return
         if (!r.success) allOK = false
         lines.push(`${p.label || p.id}: ${r.success ? '✓' : '✗'} ${r.message}`)
       } catch (e) {
+        if (!currentRun()) return
         allOK = false
         lines.push(`${p.label || p.id}: ✗ ${e instanceof ApiError ? e.message : String(e)}`)
       }
     }
+    if (!currentRun()) return
     testStatus.value = lines.join('\n')
     testOk.value = allOK
   } finally {
-    testing.value = false
+    if (runId === testSeq) testing.value = false
   }
 }
 
-const testOk = ref(true)
+onBeforeUnmount(() => {
+  alive = false
+  modelRequests.clear()
+})
 
 // ── 语言（对应 V1 LANGUAGE 卡片）──
 
@@ -330,13 +452,13 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
       </p>
 
       <!-- 每个 Provider 一张卡片 -->
-      <div v-for="(p, i) in providers" :key="`${i}-${p.id}`" class="card provider">
+      <div v-for="(p, i) in providers" :key="keyOf(p)" class="card provider">
         <div class="p-head">
           <label class="enable">
             <input
               type="checkbox"
               :checked="p.enabled"
-              @change="updateAt(i, { enabled: ($event.target as HTMLInputElement).checked })"
+              @change="updateProvider(p, { enabled: ($event.target as HTMLInputElement).checked })"
             />
             <span class="p-name">{{ p.label || `Provider ${i + 1}` }}</span>
           </label>
@@ -358,7 +480,7 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
           <input
             class="input wide"
             :value="p.label"
-            @input="updateAt(i, { label: ($event.target as HTMLInputElement).value })"
+            @input="updateProvider(p, { label: ($event.target as HTMLInputElement).value })"
           />
         </Field>
 
@@ -367,7 +489,7 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
             class="input wide"
             :value="p.endpoint"
             placeholder="https://api.example.com/v1/chat/completions"
-            @input="updateAt(i, { endpoint: ($event.target as HTMLInputElement).value })"
+            @input="updateProvider(p, { endpoint: ($event.target as HTMLInputElement).value })"
           />
         </Field>
 
@@ -381,9 +503,9 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
             autocomplete="off"
             placeholder="尚未配置密钥"
             :value="p.api_key"
-            @input="updateAt(i, { api_key: ($event.target as HTMLInputElement).value })"
+            @input="updateProvider(p, { api_key: ($event.target as HTMLInputElement).value })"
           />
-          <button class="btn tiny" type="button" :disabled="!hasKey(p)" @click="updateAt(i, { api_key: '' })">
+          <button class="btn tiny" type="button" :disabled="!hasKey(p)" @click="updateProvider(p, { api_key: '' })">
             清除
           </button>
         </Field>
@@ -393,7 +515,7 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
             class="input wide"
             :value="p.model"
             placeholder="手动填写，或点右侧 📥 拉取"
-            @input="updateAt(i, { model: ($event.target as HTMLInputElement).value })"
+            @input="updateProvider(p, { model: ($event.target as HTMLInputElement).value })"
           />
           <!-- 📥：拉取该 Provider 的可用模型。V2 新增，V1 活代码里没有这个按钮
                （只存在于从未被实例化的 settings_ui.py，见脚本区注释）。 -->
@@ -401,46 +523,46 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
             class="btn tiny fetch"
             type="button"
             title="拉取可用模型列表"
-            :disabled="stateOf(i).loading"
-            @click="fetchModelsFor(i)"
+            :disabled="stateOf(p).loading"
+            @click="fetchModelsFor(p)"
           >
-            {{ stateOf(i).loading ? '⏳' : '📥' }}
+            {{ stateOf(p).loading ? '⏳' : '📥' }}
           </button>
         </Field>
 
         <!-- 拉取结果：内联在卡片里，对齐到控件列（标签 116px + 间距 12px）。
              不弹二级窗口——设置窗口本身就是独立窗口，理由见脚本区注释。 -->
-        <div v-if="stateOf(i).open" class="picker">
+        <div v-if="stateOf(p).open" class="picker">
           <div class="picker-head">
             <span class="picker-title">可用模型 — {{ p.label || `Provider ${i + 1}` }}</span>
-            <span v-if="!stateOf(i).loading && !stateOf(i).fail && modelsOf(i).length" class="picker-meta">
-              {{ modelsOf(i).length }} 个 · {{ stateOf(i).latencyMs }}ms
+            <span v-if="!stateOf(p).loading && !stateOf(p).fail && modelsOf(p).length" class="picker-meta">
+              {{ modelsOf(p).length }} 个 · {{ stateOf(p).latencyMs }}ms
             </span>
-            <button class="picker-close" type="button" title="收起" @click="closeModelPanel(i)">✕</button>
+            <button class="picker-close" type="button" title="收起" @click="closeModelPanel(p)">✕</button>
           </div>
 
-          <p v-if="stateOf(i).loading" class="picker-hint">正在拉取模型列表…</p>
+          <p v-if="stateOf(p).loading" class="picker-hint">正在拉取模型列表…</p>
 
           <!-- 失败：先给一句中文概括说清「去查什么」，再把原始错误串作为
                技术细节放在下面。后者是 Go 的英文错误，不能当提示语直接用。 -->
-          <template v-else-if="stateOf(i).fail">
-            <p class="picker-hint bad">{{ failSummary(i) }}</p>
-            <p v-if="stateOf(i).detail" class="picker-detail">技术细节：{{ stateOf(i).detail }}</p>
+          <template v-else-if="stateOf(p).fail">
+            <p class="picker-hint bad">{{ failSummary(p) }}</p>
+            <p v-if="stateOf(p).detail" class="picker-detail">技术细节：{{ stateOf(p).detail }}</p>
           </template>
 
           <!-- success 但没有模型：这是成功的一种，必须说清楚。
                渲染成一片空白会让用户以为按钮坏了。 -->
-          <p v-else-if="modelsOf(i).length === 0" class="picker-hint warn">
+          <p v-else-if="modelsOf(p).length === 0" class="picker-hint warn">
             服务器可达但没有返回模型列表（该服务商可能不提供 GET /v1/models）。
           </p>
 
           <ul v-else class="picker-list">
-            <li v-for="(m, mi) in modelsOf(i)" :key="mi">
+            <li v-for="(m, mi) in modelsOf(p)" :key="mi">
               <button
                 class="picker-item"
                 type="button"
                 :class="{ active: m === p.model }"
-                @click="pickModel(i, m)"
+                @click="pickModel(p, m)"
               >
                 {{ m }}
               </button>
@@ -482,10 +604,16 @@ function setLanguage(field: 'target_language' | 'send_target_language', code: st
 
     <!-- ══ 测试 ══ -->
     <div class="test-row">
-      <button class="btn" type="button" :disabled="testing" @click="testAll">
+      <button class="btn" type="button" :disabled="testing" :aria-busy="testing" @click="testAll">
         {{ testing ? '测试中…' : '🔍 测试所有 Provider' }}
       </button>
-      <pre v-if="testStatus" class="test-status" :class="{ bad: !testOk }">{{ testStatus }}</pre>
+      <pre
+        v-if="testStatus"
+        class="test-status"
+        :class="{ bad: testOk === false }"
+        role="status"
+        aria-live="polite"
+      >{{ testStatus }}</pre>
     </div>
 
     <PresetDialog v-if="presetOpen" @pick="onPresetPick" @manual="onPresetManual" @close="presetOpen = false" />

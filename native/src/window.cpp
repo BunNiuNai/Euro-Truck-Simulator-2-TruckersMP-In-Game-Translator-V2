@@ -656,8 +656,10 @@ bool OverlayWindow::takeUserHide() {
 bool OverlayWindow::setDarkMode(bool dark) {
     dark_ = dark;
     // 材质已经生效的话要重新应用一次——DWM 只在设置时读取这个属性
-    if (hwnd_ && appliedBlur_ != "none") {
-        return applyBlur(appliedBlur_);
+    if (hwnd_ && blurMode_ != "none") {
+        // 重试/失败后 appliedBlur_ 可能退化成副作用结果，不能拿它覆盖期望模式；
+        // 必须继续使用调用方请求的 blurMode_（auto 仍应按 auto 重试）。
+        return applyBlur(blurMode_);
     }
     if (hwnd_) {
         // 即使当前没启用材质，也要把属性设上，供之后启用时使用

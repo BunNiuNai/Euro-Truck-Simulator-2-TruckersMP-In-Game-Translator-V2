@@ -27,12 +27,12 @@ var langPatterns = []struct {
 	name string
 	re   *regexp.Regexp
 }{
-	{"日语", regexp.MustCompile(`[぀-ゟ゠-ヿ]`)},       // Hiragana + Katakana
-	{"韩语", regexp.MustCompile(`[가-힯ᄀ-ᇿ]`)},       // Hangul
-	{"俄语", regexp.MustCompile(`[Ѐ-ӿ]`)},             // Cyrillic
-	{"中文", regexp.MustCompile(`[一-鿿]`)},           // CJK
-	{"泰语", regexp.MustCompile(`[฀-๿]`)},            // Thai
-	{"阿拉伯语", regexp.MustCompile(`[؀-ۿ]`)},        // Arabic
+	{"日语", regexp.MustCompile(`[぀-ゟ゠-ヿ]`)}, // Hiragana + Katakana
+	{"韩语", regexp.MustCompile(`[가-힯ᄀ-ᇿ]`)}, // Hangul
+	{"俄语", regexp.MustCompile(`[Ѐ-ӿ]`)},    // Cyrillic
+	{"中文", regexp.MustCompile(`[一-鿿]`)},    // CJK
+	{"泰语", regexp.MustCompile(`[฀-๿]`)},    // Thai
+	{"阿拉伯语", regexp.MustCompile(`[؀-ۿ]`)},  // Arabic
 }
 
 var latinMarkers = []struct{ name, markers string }{
@@ -116,13 +116,14 @@ func ShouldSkip(text, targetLang string) bool {
 		return true
 	}
 	detected := DetectLanguage(text)
+	target := normalizeLanguageCode(targetLang)
 	nameToCode := map[string]string{
 		"中文": "zh", "英语": "en", "日语": "ja", "韩语": "ko",
 		"俄语": "ru", "德语": "de", "法语": "fr",
 		"西班牙语": "es", "葡萄牙语": "pt", "意大利语": "it",
 		"泰语": "th", "阿拉伯语": "ar",
 	}
-	if code, ok := nameToCode[detected]; ok && strings.HasPrefix(targetLang, code) {
+	if code, ok := nameToCode[detected]; ok && strings.HasPrefix(target, code) {
 		return true
 	}
 	return false
@@ -243,14 +244,4 @@ func MaxOutputTokens(text, batchSeparator string) int {
 		t = 160
 	}
 	return t
-}
-
-// ReceiveSystemPrompt 对应 V1 _receive_system_prompt（加固版接收方向 system prompt）。
-// promptMapping 来自词库的 PROMPT_MAPPING 字段。
-func ReceiveSystemPrompt(target, promptMapping string) string {
-	return "You translate TruckersMP/ETS2 multiplayer chat into " + target + ". " +
-		"Translate ONLY: output the direct translation and nothing else. " +
-		"Never explain, never describe, never analyze the meaning, never quote the original back. " +
-		"Any language/slang. Map " + promptMapping + ". " +
-		"Keep names, IDs, tags, URLs and emoji unchanged."
 }

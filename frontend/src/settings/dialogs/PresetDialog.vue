@@ -16,6 +16,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, ApiError } from '../../api/client'
 import type { Preset, PresetsPayload, Provider } from '../../api/types'
+import { buildEndpoint } from '../endpoint'
 
 const emit = defineEmits<{
   (e: 'pick', provider: Provider): void
@@ -27,11 +28,7 @@ const data = ref<PresetsPayload | null>(null)
 const error = ref('')
 const keyword = ref('')
 
-/** 与 V1 provider_presets.build_endpoint 一致 */
-function buildEndpoint(p: Preset): string {
-  const base = (p.endpoint ?? '').replace(/\/+$/, '')
-  return p.apiFormat === 'anthropic' ? `${base}/v1/messages` : `${base}/v1/chat/completions`
-}
+// 端点拼接规则（含已带版本段/完整路径去重）见 ../endpoint.ts。
 
 function matches(p: Preset): boolean {
   const k = keyword.value.trim().toLowerCase()
@@ -92,16 +89,26 @@ function pick(p: Preset): void {
   })
 }
 
+/** 卸载后到达的请求结果直接丢弃。 */
+let alive = true
+
 onMounted(async () => {
-  try {
-    data.value = await api.getPresets()
-  } catch (e) {
-    error.value = e instanceof ApiError ? e.message : String(e)
-  }
+  // 监听必须在 await 之前注册：若请求还在途时弹窗被关闭，也能在 onBeforeUnmount
+  // 里清理；旧写法在 await 之后才 addEventListener，一旦提前卸载就永久泄漏，
+  // 重复打开还会叠加多个 Escape 监听。
   window.addEventListener('keydown', onKey)
+  try {
+    const payload = await api.getPresets()
+    if (alive) data.value = payload
+  } catch (e) {
+    if (alive) error.value = e instanceof ApiError ? e.message : String(e)
+  }
 })
 
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  alive = false
+  window.removeEventListener('keydown', onKey)
+})
 
 function onKey(e: KeyboardEvent): void {
   if (e.key === 'Escape') emit('close')
@@ -110,7 +117,7 @@ function onKey(e: KeyboardEvent): void {
 
 <template>
   <div class="mask" @click.self="emit('close')">
-    <div class="dialog" role="dialog" aria-label="选择预设">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="选择预设">
       <header class="head">
         <h2>📦 选择预设</h2>
         <button class="x" type="button" title="关闭" @click="emit('close')">✕</button>
@@ -122,14 +129,15 @@ function onKey(e: KeyboardEvent): void {
           v-model="keyword"
           class="search"
           type="text"
+          aria-label="搜索预设"
           placeholder="搜索服务商名称或描述…"
         />
         <span class="count">{{ total }} 个</span>
       </div>
 
       <div class="scroll">
-        <p v-if="error" class="err">加载预设失败：{{ error }}</p>
-        <p v-else-if="!data" class="hint">加载中…</p>
+        <p v-if="error" class="err" role="alert">加载预设失败：{{ error }}</p>
+        <p v-else-if="!data" class="hint" role="status">加载中…</p>
         <p v-else-if="total === 0" class="hint">没有匹配的预设</p>
 
         <section v-for="g in groups" :key="g.id" class="group">

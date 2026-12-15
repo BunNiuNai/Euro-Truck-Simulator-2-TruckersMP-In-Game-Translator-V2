@@ -115,6 +115,17 @@ add_executable(translator_native
 )
 target_include_directories(translator_native PRIVATE include src)
 
+# native 是 Go 托管的常驻后台进程，不是给用户双击打开的控制台程序。
+# 默认的 console 子系统会让 Windows 为它分配一个 conhost 黑框——即使 Go 已经
+# 把 stdout/stderr 重定向到日志，黑框仍会出现在桌面上。改成 GUI 子系统；
+# 入口仍是普通 main，因此直接指定 CRT 的 mainCRTStartup，而不改成 WinMain。
+set_target_properties(translator_native PROPERTIES WIN32_EXECUTABLE TRUE)
+if(MSVC)
+    target_link_options(translator_native PRIVATE "/ENTRY:mainCRTStartup")
+elseif(MINGW)
+    target_link_options(translator_native PRIVATE "-Wl,-e,mainCRTStartup")
+endif()
+
 # 自测入口：不依赖任何测试框架，跑完以退出码表明成败
 add_executable(translator_native_tests
     tests/test_json.cpp

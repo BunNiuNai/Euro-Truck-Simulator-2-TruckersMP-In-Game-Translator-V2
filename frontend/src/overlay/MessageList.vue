@@ -29,11 +29,16 @@ function onScroll(): void {
   atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX
 }
 
+// 不能只看 length：列表达到 max_messages 后，每次追加都会同时丢掉最旧一条，
+// 长度始终不变；快照替换、裁剪和等长换尾也同样看不见。观察具体 id 序列既能
+// 覆盖这些情况，又不会因为译文对象被重新赋值而误触发滚动。
 watch(
-  () => props.messages.length,
+  () => props.messages.map((m) => m.id).join('\u0000'),
   async () => {
     if (!atBottom.value) return
     await nextTick()
+    // DOM 更新前用户可能刚往上翻了，不能在异步回调里重新抢走视线。
+    if (!atBottom.value) return
     const el = scroller.value
     if (el) el.scrollTop = el.scrollHeight
   },
@@ -54,7 +59,7 @@ defineExpose({ scrollToBottom })
     <div v-if="messages.length === 0" class="empty">等待聊天消息…</div>
     <MessageItem
       v-for="m in messages"
-      :key="m.id || `${m.timestamp}-${m.speaker}-${m.original}`"
+      :key="m.id"
       :msg="m"
       :show-language="showLanguage"
       :show-original="showOriginal"
@@ -69,12 +74,15 @@ defineExpose({ scrollToBottom })
   min-height: 0; /* 没有它，flex 子项不会收缩，滚动条永远不出现 */
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 4px 10px;
+  padding: 5px 10px 8px;
 }
 
 .empty {
-  color: var(--msg-timestamp);
+  color: var(--text-tertiary);
   text-align: center;
-  padding-top: 24px;
+  padding-top: 30px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  text-shadow: var(--overlay-text-shadow);
 }
 </style>

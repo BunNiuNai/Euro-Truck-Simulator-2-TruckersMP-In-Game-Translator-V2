@@ -1,14 +1,16 @@
 // Package task 发送方向的编排（翻译 → 输入到游戏 → 记录）。
 //
 // V1 对照：
-//   compose_sender.py:ComposeSender（手动发送）
-//   main.py:SettingsDialog 的广告发送状态机（_ad_start / _ad_tick / _ad_stop）
+//
+//	compose_sender.py:ComposeSender（手动发送）
+//	main.py:SettingsDialog 的广告发送状态机（_ad_start / _ad_tick / _ad_stop）
 //
 // ⚠️ 与 V1 的**有意差异**：V1 的广告发送状态机活在设置窗口里，所以
-//    关掉设置窗口发送就停了——V1 自己都在界面上写红字警告
-//    「使用广告发送请不要关闭设置界面」。V2 把状态机搬到 Go 侧：
-//    界面只是控制面板，关掉窗口发送照常继续。
-//    这是消除一个已知限制，属于有意改进（记作 D17）。
+//
+//	关掉设置窗口发送就停了——V1 自己都在界面上写红字警告
+//	「使用广告发送请不要关闭设置界面」。V2 把状态机搬到 Go 侧：
+//	界面只是控制面板，关掉窗口发送照常继续。
+//	这是消除一个已知限制，属于有意改进（记作 D17）。
 //
 // 本包不解析热键：VK/Mods 由调用方通过 HotkeyResolver 提供，
 // 保持「热键解析只有一处实现」（缺陷 D7）。
@@ -95,8 +97,34 @@ type AdSender struct {
 	failed    int
 	lastErr   string
 
-	stopCh chan struct{}
-	doneCh chan struct{}
+	// lifecycleMu 串行化 Start/Stop（等待在途工作时不持有 mu，回调可读 Status）。
+	lifecycleMu sync.Mutex
+	run         *adRun
+	// gen 是状态与通知的共同代次：Start 分配新运行代次，Stop 也递增它以
+	// 立即作废已排队但尚未投递的 running:true 状态，最终 stopped 使用新代次。
+	gen uint64
+
+	// 回调只在独立 notifier 中执行：Stop 等待 loop/发送时，即使 onStatus 里
+	// 再次调用 Stop/Start 也不会等待自己。无界 FIFO 保证旧代次的收尾事件
+	// 一定排在新 Start 之前，再配合 gen 过滤避免污染重启后的状态。
+	notifyMu    sync.Mutex
+	notifyQueue []adNotification
+	notifyRun   bool
+}
+
+type adRun struct {
+	gen    uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	sends  sync.WaitGroup
+}
+
+type adNotification struct {
+	gen     uint64
+	status  *Status
+	level   string
+	logText string
 }
 
 // New 创建发送器。
@@ -145,6 +173,9 @@ func (a *AdSender) Configure(messages []string, intervalMin int, hotkey string) 
 
 // Start 开始循环发送。已在运行时不重复启动。
 func (a *AdSender) Start() error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	a.mu.Lock()
 	if a.running {
 		a.mu.Unlock()
@@ -176,39 +207,53 @@ func (a *AdSender) Start() error {
 	a.failed = 0
 	a.lastErr = ""
 	a.remaining = int(a.interval / time.Second)
-	a.stopCh = make(chan struct{})
-	a.doneCh = make(chan struct{})
+	a.gen++
+	runCtx, cancel := context.WithCancel(context.Background())
+	run := &adRun{
+		gen: a.gen, ctx: runCtx, cancel: cancel, done: make(chan struct{}),
+	}
+	a.run = run
 	a.advanceLocked()
 
 	st := a.statusLocked()
 	intervalMin := int(a.interval / time.Minute)
 	a.mu.Unlock()
 
-	a.emit(st)
-	a.logf("INFO", fmt.Sprintf("开始发送，间隔 %d 分钟", intervalMin))
+	a.emit(run.gen, st)
+	a.logf(run.gen, "INFO", fmt.Sprintf("开始发送，间隔 %d 分钟", intervalMin))
 
-	go a.loop()
+	go a.loop(run)
 	return nil
 }
 
 // Stop 停止循环。幂等。
 func (a *AdSender) Stop() {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	a.mu.Lock()
 	if !a.running {
 		a.mu.Unlock()
 		return
 	}
+	run := a.run
 	a.running = false
-	close(a.stopCh)
-	done := a.doneCh
 	a.index = -1
 	a.remaining = 0
+	// 同一个运行代次里，notifier 可能还排着倒计时/发送结果产生的
+	// running:true 通知。仅置 running=false 不够：这些旧通知仍会在 Stop
+	// 返回后调用 OnStatus，甚至把 UI 从 HTTP 停止响应写回的 false 改回 true。
+	// 递增代次让它们统一失效；下面的 stopped 用这个新代次，不能被一起滤掉。
+	a.gen++
+	stoppedGen := a.gen
 	st := a.statusLocked()
 	a.mu.Unlock()
 
-	<-done // 等状态机真正退出，避免 Stop 返回后还在发
-	a.emit(st)
-	a.logf("INFO", "已暂停")
+	run.cancel()     // 立即停掉定时器/状态机，不再产生新发送
+	<-run.done       // 先保证 loop 退出
+	run.sends.Wait() // native 的 input.send 无法中途取消，必须等已发出的按键序列真正收尾
+	a.emit(stoppedGen, st)
+	a.logf(stoppedGen, "INFO", "已暂停")
 }
 
 // Status 返回当前快照。
@@ -267,42 +312,81 @@ func (a *AdSender) advanceLocked() {
 	a.index = (start + 1) % n
 }
 
-func (a *AdSender) emit(st Status) {
-	if a.onStatus != nil {
-		a.onStatus(st)
+func (a *AdSender) emit(gen uint64, st Status) {
+	if a.onStatus == nil {
+		return
 	}
+	a.enqueue(adNotification{gen: gen, status: &st})
 }
 
-func (a *AdSender) logf(level, text string) {
-	if a.onLog != nil {
-		a.onLog(level, text)
+func (a *AdSender) logf(gen uint64, level, text string) {
+	if a.onLog == nil {
+		return
+	}
+	a.enqueue(adNotification{gen: gen, level: level, logText: text})
+}
+
+func (a *AdSender) enqueue(n adNotification) {
+	a.notifyMu.Lock()
+	a.notifyQueue = append(a.notifyQueue, n)
+	if !a.notifyRun {
+		a.notifyRun = true
+		go a.notifyLoop()
+	}
+	a.notifyMu.Unlock()
+}
+
+func (a *AdSender) notifyLoop() {
+	for {
+		a.notifyMu.Lock()
+		if len(a.notifyQueue) == 0 {
+			a.notifyRun = false
+			a.notifyMu.Unlock()
+			return
+		}
+		n := a.notifyQueue[0]
+		a.notifyQueue = a.notifyQueue[1:]
+		a.notifyMu.Unlock()
+
+		// 新代次已开始时丢弃旧代次尚在队列中的状态/日志。
+		a.mu.Lock()
+		current := a.gen
+		a.mu.Unlock()
+		if n.gen != current {
+			continue
+		}
+		if n.status != nil && a.onStatus != nil {
+			a.onStatus(*n.status)
+		} else if n.status == nil && a.onLog != nil {
+			a.onLog(n.level, n.logText)
+		}
 	}
 }
 
 // loop 是状态机主体。每秒步进一次，与 V1 的 `_ad_schedule_tick` 同序：
 // 先看倒计时是否归零（归零则发送并重置），再减一。
-func (a *AdSender) loop() {
-	defer close(a.doneCh)
+func (a *AdSender) loop(run *adRun) {
+	defer close(run.done)
 
 	t := time.NewTicker(a.tick)
 	defer t.Stop()
 
 	// V1 是启动后立刻跑一次 tick（而不是先等一秒）
-	a.step()
+	a.step(run)
 
 	for {
 		select {
-		case <-a.stopCh:
+		case <-run.ctx.Done():
 			return
 		case <-t.C:
-			a.step()
+			a.step(run)
 		}
 	}
 }
 
-func (a *AdSender) step() {
+func (a *AdSender) step(run *adRun) {
 	a.mu.Lock()
-	if !a.running {
+	if !a.running || a.run != run || run.ctx.Err() != nil {
 		a.mu.Unlock()
 		return
 	}
@@ -319,10 +403,14 @@ func (a *AdSender) step() {
 		hotkey := a.hotkey
 		a.mu.Unlock()
 
-		a.emit(st)
+		a.emit(run.gen, st)
 		if text != "" {
 			// 发送放到 goroutine：一次约 1.5 秒，不该挡住状态机的秒级步进
-			go a.send(idx, text, hotkey)
+			run.sends.Add(1)
+			go func() {
+				defer run.sends.Done()
+				a.send(run, idx, text, hotkey)
+			}()
 		}
 		return
 	}
@@ -330,33 +418,41 @@ func (a *AdSender) step() {
 	a.remaining--
 	st := a.statusLocked()
 	a.mu.Unlock()
-	a.emit(st)
+	a.emit(run.gen, st)
 }
 
-func (a *AdSender) send(idx int, text, hotkey string) {
+func (a *AdSender) send(run *adRun, idx int, text, hotkey string) {
 	vk, mods := uint32(0), uint32(0)
 	if a.resolver != nil {
 		vk, mods = a.resolver.Resolve(hotkey)
 	}
 	if vk == 0 {
-		a.recordResult(idx, text, fmt.Errorf("无法解析热键 %q", hotkey))
+		a.recordResult(run, idx, text, fmt.Errorf("无法解析热键 %q", hotkey))
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), a.sendTimeout)
+	// Stop 只取消调度；不能用 run.ctx 截断在途 IPC 等待。native 的 input.send
+	// 会继续按热键、粘贴、回车约 1.5 秒，Go 如果因取消提前返回，Stop 就可能在
+	// 旧广告仍被键入时放行新会话。允许隔离本次调用，但保留自包头超时。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), a.sendTimeout)
 	defer cancel()
 
 	err := a.sender.SendChatMessage(ctx, text, vk, mods, a.delayMs)
-	a.recordResult(idx, text, err)
+	a.recordResult(run, idx, text, err)
 }
 
-func (a *AdSender) recordResult(idx int, text string, err error) {
+func (a *AdSender) recordResult(run *adRun, idx int, text string, err error) {
 	preview := text
 	if len([]rune(preview)) > 30 {
 		preview = string([]rune(preview)[:30]) + "..."
 	}
 
 	a.mu.Lock()
+	// 旧代次发送即使不遵守 context 而晚返回，也只能被丢弃，不能写入新会话。
+	if a.run != run || !a.running || a.gen != run.gen {
+		a.mu.Unlock()
+		return
+	}
 	if err != nil {
 		a.failed++
 		a.lastErr = err.Error()
@@ -368,9 +464,9 @@ func (a *AdSender) recordResult(idx int, text string, err error) {
 	a.mu.Unlock()
 
 	if err != nil {
-		a.logf("ERROR", fmt.Sprintf("发送失败 消息%d: %v", idx+1, err))
+		a.logf(run.gen, "ERROR", fmt.Sprintf("发送失败 消息%d: %v", idx+1, err))
 	} else {
-		a.logf("INFO", fmt.Sprintf("已发送 消息%d: %s", idx+1, preview))
+		a.logf(run.gen, "INFO", fmt.Sprintf("已发送 消息%d: %s", idx+1, preview))
 	}
-	a.emit(st)
+	a.emit(run.gen, st)
 }

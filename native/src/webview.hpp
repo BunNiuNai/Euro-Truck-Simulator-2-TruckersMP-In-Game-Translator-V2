@@ -18,6 +18,7 @@
 #define TN_WEBVIEW_HPP
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace tn {
@@ -43,6 +44,11 @@ public:
 
     void show();
     void hide();
+    // 父窗口可见性变化、或控制器异步创建完成时调用：把“上层希望显示”与
+    // “父 HWND 当前可见”协调成 controller 的 IsVisible。UI 线程上可安全重复调用。
+    void syncVisibility();
+    // 最近一次 show()/hide() 请求（不等于 controller 当前是否可见）。
+    bool desiredVisible() const;
     void close();
 
     // ── 进程退出前的显式收尾 ─────────────────────────────────
@@ -120,7 +126,9 @@ public:
     static bool compiled();
 
 private:
-    Impl* impl_;
+    // 回调只持有 weak_ptr：close/析构/重建会让旧 token 失效；最后一个强引用
+    // 属于 WebViewHost，COM 回调绝不可能把 Impl 留活到宿主销毁之后。
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace tn

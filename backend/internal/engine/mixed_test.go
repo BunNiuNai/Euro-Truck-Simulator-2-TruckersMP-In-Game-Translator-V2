@@ -79,10 +79,10 @@ func TestMixedSegmentPartialFailureKeepsOthersTranslated(t *testing.T) {
 	}
 }
 
-// 混合路径的缓存状态是 "mixed" 而不是 "error"——因为整条消息**有**产出
-// （失败的片段退回了原文）。这一点影响缓存：V1 的 `_flush_llm` 会把它写进
-// 缓存（translator.py:428），而 "error" 状态按缺陷 D14 是不写的。
-func TestMixedPartialFailureIsCachedNotMarkedAsError(t *testing.T) {
+// 混合路径的缓存状态是 "mixed" 而不是 "error"——因为整条消息仍有产出
+// （失败片段退回原文）。但该结果并不完整，不能把失败固化进成功缓存；
+// 下次同文仍应重新尝试，Provider 恢复后能拿到完整译文。
+func TestMixedPartialFailureIsNotCached(t *testing.T) {
 	llm := &fakeLLM{err: errors.New("[网络错误] 连接超时")}
 	tr := newTranslator(t, llm, true)
 
@@ -90,20 +90,22 @@ func TestMixedPartialFailureIsCachedNotMarkedAsError(t *testing.T) {
 	if first.CacheState != "mixed" {
 		t.Fatalf("混合路径的状态应为 mixed，实际 %q", first.CacheState)
 	}
+	if st := tr.Stats(); st.Translated != 0 {
+		t.Fatalf("含失败片段的混合结果不应计为成功翻译，实际 %+v", st)
+	}
 
-	// 第二次同一条消息应命中缓存，不再调 LLM
+	// 第二次同一条消息应重新尝试，而不是用上次的残缺结果冒充命中
 	before := llm.callCount()
 	second := tr.Translate(context.Background(), ev("早上好 hello"))
 
-	if second.CacheState != "hit" {
-		t.Errorf("整条回退原文的结果应被缓存（V1 translator.py:428），实际状态 %q",
-			second.CacheState)
+	if second.CacheState == "hit" {
+		t.Error("失败片段回退原文的结果不应写入成功缓存")
 	}
-	if llm.callCount() != before {
-		t.Errorf("缓存命中不该再调 LLM，实际新增 %d 次", llm.callCount()-before)
+	if llm.callCount() <= before {
+		t.Error("未缓存的部分失败结果应允许重试")
 	}
 	if second.Translated != first.Translated {
-		t.Errorf("命中缓存的译文应与首次一致：%q vs %q", second.Translated, first.Translated)
+		t.Errorf("重试失败后的回退译文应与首次一致：%q vs %q", second.Translated, first.Translated)
 	}
 }
 

@@ -66,6 +66,7 @@ onBeforeUnmount(() => {
     <div class="left">
       <span class="version">{{ version }}</span>
       <span class="dot">·</span>
+      <span class="status-dot" :class="{ connected }" aria-hidden="true" />
       <span class="server" :class="{ connected }">{{ server }}</span>
     </div>
     <span class="clock">{{ clock }}</span>
@@ -79,7 +80,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 0 12px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), transparent);
 
   /* 拖动窗口的抓取带：mousedown 由父组件接到 useWindowDrag('caption')。
      指针用 default 而不是 V1 的 fleur——V1 的 fleur 施在整个画布上，
@@ -92,8 +95,8 @@ onBeforeUnmount(() => {
 
 .left {
   display: flex;
-  align-items: baseline;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -101,15 +104,43 @@ onBeforeUnmount(() => {
    V1 `overlay.py:193-216` 的标题栏用的是 9pt，直接写成 9px 会小掉四分之一。
    9pt → 12px。 */
 .version {
-  font-size: 12px;
-  font-weight: bold;
-  color: var(--text);
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--overlay-panel-border);
+  border-radius: 999px;
+  background: var(--overlay-kbd-bg);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.025em;
+  line-height: 18px;
+  color: var(--accent);
 }
 
-.dot,
-.server,
-.clock {
+.dot {
+  flex: none;
+  color: var(--text-tertiary);
+  opacity: 0.55;
+}
+
+.status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-disabled);
+  transition:
+    background var(--motion-normal),
+    box-shadow var(--motion-normal);
+}
+
+.status-dot.connected {
+  background: var(--ok);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--ok) 70%, transparent);
+}
+
+.server {
   font-size: 12px;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
@@ -120,13 +151,21 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 
+.clock {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--overlay-kbd-bg);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+
 .server {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.clock {
-  flex: none;
 }
 </style>

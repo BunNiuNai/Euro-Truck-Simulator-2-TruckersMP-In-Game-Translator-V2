@@ -21,6 +21,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,10 +68,10 @@ type Health struct {
 // ── 客户端 ────────────────────────────────────────────────────
 
 const (
-	defaultTimeout   = 8 * time.Second
-	breakerFailures  = 3 // 连续失败达到此数进入冷却
-	breakerBaseCool  = 30 * time.Second
-	breakerMaxCool   = 120 * time.Second
+	defaultTimeout  = 8 * time.Second
+	breakerFailures = 3 // 连续失败达到此数进入冷却
+	breakerBaseCool = 30 * time.Second
+	breakerMaxCool  = 120 * time.Second
 )
 
 // Result 是一次成功翻译的结果。
@@ -78,6 +79,8 @@ type Result struct {
 	Translated string
 	Provider   string // Provider 的 label
 	Model      string
+	Target     string // 本次实际使用的目标语言快照
+	Scope      string // 目标语言 + 全部 Provider 配置的稳定指纹
 }
 
 // Logf 是可选日志回调（nil 时静默）。
@@ -85,11 +88,14 @@ type Logf func(level, module, msg string)
 
 // Client 调用一组 Provider。
 type Client struct {
-	providers    []config.Provider
-	target       string
-	http         *http.Client
-	logf         Logf
-	systemPrompt func(target string) string
+	providers       []config.Provider
+	target          string
+	http            *http.Client
+	requestTimeout  time.Duration
+	logf            Logf
+	systemPrompt    func(target string) string
+	promptFor       func(target, input string) string
+	allowSameOutput bool
 
 	mu     sync.Mutex
 	health map[string]*Health
@@ -99,12 +105,20 @@ type Client struct {
 type Options struct {
 	Providers []config.Provider
 	// Target 是目标语言（用于结果校验），例如 "zh-CN"
-	Target string
+	Target  string
 	Timeout time.Duration // 0 表示默认 8 秒
 	Logf    Logf
 	// SystemPrompt 由调用方注入（engine.ReceiveSystemPrompt），
 	// 这样 providers 不必知道 prompt 文案，避免两个包互相依赖。
 	SystemPrompt func(target string) string
+	// PromptFor 可按本次输入选择提示词（单条聊天 vs --- 分隔的批量协议）。
+	// 非空时优先于 SystemPrompt；providers 仍无需依赖 engine 包。
+	PromptFor func(target, input string) string
+	// AllowSameOutput 允许模型原样返回输入。默认 false：接收方向仍按 V1
+	// 把“原文=译文”当作未翻译。发送方向语言启发式无法可靠区分拉丁语系
+	// （例如 Bonjour 可能被判成英语），需要允许模型对已正确语言的输入原样返回；
+	// compose.ValidateForTarget 随后仍会做目标文字系统校验，拒绝中文冒充外文。
+	AllowSameOutput bool
 }
 
 // New 创建客户端。
@@ -114,13 +128,30 @@ func New(opts Options) *Client {
 		t = defaultTimeout
 	}
 	return &Client{
-		providers:    opts.Providers,
-		target:       opts.Target,
-		http:         &http.Client{Timeout: t},
-		logf:         opts.Logf,
-		systemPrompt: opts.SystemPrompt,
-		health:       map[string]*Health{},
+		providers: opts.Providers,
+		target:    opts.Target,
+		// 超时必须由每次请求的 context 控制：Provider.timeout 可以大于
+		// Options.Timeout / 8 秒，http.Client 上的硬上限会把请求在半路截断。
+		http:            &http.Client{},
+		requestTimeout:  t,
+		logf:            opts.Logf,
+		systemPrompt:    opts.SystemPrompt,
+		promptFor:       opts.PromptFor,
+		allowSameOutput: opts.AllowSameOutput,
+		health:          map[string]*Health{},
 	}
+}
+
+// timeoutFor 返回这一家 Provider 的单次请求上限。
+// Provider 自己配置的正 timeout 优先；否则使用客户端默认值。
+func (c *Client) timeoutFor(p config.Provider) time.Duration {
+	if p.Timeout > 0 {
+		return time.Duration(p.Timeout) * time.Second
+	}
+	if c.requestTimeout > 0 {
+		return c.requestTimeout
+	}
+	return defaultTimeout
 }
 
 // SetProviders 替换 Provider 列表（配置热重载时使用）。
@@ -162,6 +193,26 @@ func (c *Client) snapshot() ([]config.Provider, string) {
 	out := make([]config.Provider, len(c.providers))
 	copy(out, c.providers)
 	return out, c.target
+}
+
+// cacheScopeFor 对会影响翻译结果的请求维度做稳定指纹。列表顺序、目标语言、
+// Provider 身份/端点/模型/密钥及额外请求字段都参与；缓存不能拿一家或
+// 一个模型的结果去命中另一套配置。超时不属于内容维度，但随配置一起入指纹
+// 只会造成保守的失效，不会串缓存。
+func cacheScopeFor(target string, list []config.Provider) string {
+	data, _ := json.Marshal(struct {
+		Version   int
+		Target    string
+		Providers []config.Provider
+	}{1, target, list})
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("providers:sha256:%x", sum[:])
+}
+
+// CacheScope 返回按当前 Provider 快照与给定目标语言计算的缓存作用域。
+func (c *Client) CacheScope(target string) string {
+	list, _ := c.snapshot()
+	return cacheScopeFor(target, list)
 }
 
 func (c *Client) log(level, msg string) {
@@ -237,6 +288,7 @@ type outcome struct {
 // 对应 V1 _call_api_internal。**没有轮转分支**——V1 的轮转是残留变量（D12）。
 func (c *Client) Translate(ctx context.Context, text string) (Result, error) {
 	all, target := c.snapshot()
+	scope := cacheScopeFor(target, all)
 
 	var enabled []config.Provider
 	for _, p := range all {
@@ -275,7 +327,8 @@ func (c *Client) Translate(ctx context.Context, text string) (Result, error) {
 				return
 			}
 			// 无效结果（空/等于原文/目标中文却无中文）视为失败，继续等其他家
-			if dictionary.LooksUntranslated(text, out, target) {
+			sameOutput := strings.EqualFold(strings.TrimSpace(text), strings.TrimSpace(out))
+			if dictionary.LooksUntranslated(text, out, target) && !(c.allowSameOutput && sameOutput) {
 				ch <- outcome{label: p.Label, err: &Error{
 					Code:   domain.ErrBadResponse,
 					Detail: "竞速结果无效（未通过未翻译校验）",
@@ -284,7 +337,7 @@ func (c *Client) Translate(ctx context.Context, text string) (Result, error) {
 				return
 			}
 			ch <- outcome{label: p.Label, result: Result{
-				Translated: out, Provider: p.Label, Model: p.Model,
+				Translated: out, Provider: p.Label, Model: p.Model, Target: target, Scope: scope,
 			}}
 		}(p)
 	}
@@ -332,15 +385,11 @@ func (c *Client) callProvider(
 		endpoint = "https://" + endpoint
 	}
 
-	timeout := defaultTimeout
-	if p.Timeout > 0 {
-		timeout = time.Duration(p.Timeout) * time.Second
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeoutFor(p))
 	defer cancel()
 
 	maxTokens := MaxOutputTokens(text, "\n---\n")
-	system := c.buildSystemPrompt(target)
+	system := c.buildSystemPrompt(target, text)
 
 	var payload map[string]any
 	if p.APIFormat == "anthropic" {
@@ -408,7 +457,10 @@ func (c *Client) callProvider(
 }
 
 // buildSystemPrompt 生成 system prompt；未注入时用一个最小可用版本。
-func (c *Client) buildSystemPrompt(target string) string {
+func (c *Client) buildSystemPrompt(target, input string) string {
+	if c.promptFor != nil {
+		return c.promptFor(target, input)
+	}
 	if c.systemPrompt != nil {
 		return c.systemPrompt(target)
 	}
@@ -575,9 +627,12 @@ func (c *Client) TestConnection(ctx context.Context, p config.Provider) TestResu
 		"max_tokens":  5,
 		"temperature": 0,
 	}
-	body, _ := json.Marshal(payload)
+	body, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		return TestResult{Message: "请求构造失败: " + marshalErr.Error()}
+	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeoutFor(p))
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -598,7 +653,10 @@ func (c *Client) TestConnection(ctx context.Context, p config.Provider) TestResu
 		return TestResult{Message: code.Message(""), LatencyMs: latency}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return TestResult{Message: "读取响应失败: " + readErr.Error(), LatencyMs: latency}
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		detail := parseAPIError(raw)
@@ -659,7 +717,7 @@ func (c *Client) FetchModels(ctx context.Context, p config.Provider) ModelList {
 	modelsURL := base + "/v1/models"
 
 	start := time.Now()
-	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeoutFor(p))
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, modelsURL, nil)
 	if err != nil {
@@ -676,7 +734,10 @@ func (c *Client) FetchModels(ctx context.Context, p config.Provider) ModelList {
 		return ModelList{Error: err.Error(), LatencyMs: latency}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if readErr != nil {
+		return ModelList{Error: readErr.Error(), LatencyMs: latency}
+	}
 
 	if resp.StatusCode != 200 {
 		return ModelList{

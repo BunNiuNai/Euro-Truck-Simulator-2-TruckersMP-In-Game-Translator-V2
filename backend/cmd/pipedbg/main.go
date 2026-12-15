@@ -3,8 +3,9 @@
 // 为什么单独写一个而不是用 nativeprobe：nativeprobe 走正常路径，
 // 一旦卡在**不可中断的系统调用**里（Windows 的同步 ReadFile/WriteFile 就是），
 // context 超时和任何 Go 层的超时都救不回来——只能等外部把进程杀掉。
-// 这个工具把 I/O 放在单独 goroutine，主线程到点就打印「卡在哪一步」并退出，
-// 所以它**永远不会挂住**。
+// 这个工具把 I/O 放在单独 goroutine，主线程到点就打印「卡在哪一步」并以
+// 退出码 2 结束。同步 syscall 本身仍不可取消；若由本程序启动 native，超时
+// 路径会先杀子进程并在有限宽限内回收，避免留下孤儿进程。
 //
 // 用法：
 //
@@ -45,6 +46,8 @@ func (t *tracker) get() string {
 	defer t.mu.Unlock()
 	return t.step
 }
+
+const nativeShutdownGrace = 3 * time.Second
 
 var failed bool
 
@@ -162,19 +165,66 @@ func run(pipe string, tr *tracker) {
 	ok("响应: %s", string(resp))
 }
 
+type spawnedNative struct {
+	cmd     *exec.Cmd
+	logPath string
+	logFile *os.File
+
+	stopOnce sync.Once
+	stopErr  error
+}
+
+// stop 强制结束子进程并在调用方给定的宽限内等待 Cmd.Wait 完成。
+// 超时（或清理竞态）不依赖 os.Exit 跳过 defer：调用方可先显式调用它，
+// 随后 defer 再调用时由 sync.Once 复用同一个结果，不会重复 Wait。
+func (n *spawnedNative) stop(grace time.Duration) error {
+	n.stopOnce.Do(func() {
+		if n.cmd == nil {
+			return
+		}
+		if n.cmd.Process != nil {
+			// 进程可能已经自行退出，因此 Kill 的错误不直接决定清理失败；
+			// 真正判据是下面的 Wait 是否能在宽限内返回。
+			_ = n.cmd.Process.Kill()
+		}
+		waited := make(chan error, 1)
+		go func() { waited <- n.cmd.Wait() }()
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-waited:
+			// 对“强制终止”而言非零 Wait 退出码是预期的；只关心已回收。
+		case <-timer.C:
+			n.stopErr = fmt.Errorf("native 进程在 %.1f 秒清理宽限内未退出", grace.Seconds())
+		}
+		if n.logFile != nil {
+			_ = n.logFile.Close()
+		}
+	})
+	return n.stopErr
+}
+
+func (n *spawnedNative) printLog() {
+	if b, err := os.ReadFile(n.logPath); err == nil {
+		fmt.Printf("=== native 日志（%s）===\n%s\n", n.logPath, string(b))
+	} else {
+		fmt.Printf("  · 读取 native 日志失败（%s）: %v\n", n.logPath, err)
+	}
+}
+
 // spawnNative 用与 ipc 测试**完全相同**的方式启动 native 子进程，
 // 好复现「由 Go 启动」与「由外部启动」的差异。
 //
 // 关键点与测试一致：stdout/stderr 重定向到**文件**而不是 bytes.Buffer
 // ——后者会让 Go 创建匿名管道。
-func spawnNative(exe, pipeName string) (*exec.Cmd, string, error) {
+func spawnNative(exe, pipeName string) (*spawnedNative, error) {
 	logPath := os.Getenv("PIPEDBG_LOG")
 	if logPath == "" {
 		logPath = "pipedbg-native.log"
 	}
 	f, err := os.Create(logPath)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	cmd := exec.Command(exe, "--pipe", pipeName)
@@ -182,9 +232,9 @@ func spawnNative(exe, pipeName string) (*exec.Cmd, string, error) {
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
 		f.Close()
-		return nil, logPath, err
+		return nil, err
 	}
-	return cmd, logPath, nil
+	return &spawnedNative{cmd: cmd, logPath: logPath, logFile: f}, nil
 }
 
 // runViaIPC 用**真实的生产代码**（internal/ipc）走一遍握手。
@@ -269,6 +319,12 @@ func runConcurrent(pipe string, tr *tracker) {
 }
 
 func main() {
+	os.Exit(runMain())
+}
+
+// runMain 返回退出码，不在内部直接 os.Exit；这样 start 后的 defer 清理在
+// 失败与超时路径上都一定能执行，最终只有 main 根据返回值结束进程。
+func runMain() int {
 	spawn := flag.String("spawn", "", "native 可执行文件路径；给出时由本程序启动它")
 	viaIPC := flag.Bool("ipc", false, "改走 internal/ipc 的生产代码路径")
 	concurrent := flag.Bool("concurrent", false, "验证「同步句柄并发读挡住写」的假设")
@@ -292,7 +348,7 @@ func main() {
 			fmt.Println("用法: pipedbg <管道名> [超时秒数]")
 			fmt.Println("      pipedbg -spawn <native.exe> [超时秒数]")
 			fmt.Println("      pipedbg -spawn <native.exe> -ipc [超时秒数]")
-			os.Exit(1)
+			return 1
 		}
 		pipe = rest[0]
 		if len(rest) >= 2 {
@@ -304,22 +360,21 @@ func main() {
 
 	fmt.Println("=== 管道诊断 ===")
 
+	var native *spawnedNative
 	if nativeExe != "" {
-		cmd, logPath, err := spawnNative(nativeExe, pipe)
+		var err error
+		native, err = spawnNative(nativeExe, pipe)
 		if err != nil {
 			fmt.Printf("  ✗ 启动 native 失败: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 		defer func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_, _ = cmd.Process.Wait()
+			if err := native.stop(nativeShutdownGrace); err != nil {
+				fmt.Printf("  ✗ 清理 native 失败: %v\n", err)
 			}
-			if b, err := os.ReadFile(logPath); err == nil {
-				fmt.Printf("=== native 日志（%s）===\n%s\n", logPath, string(b))
-			}
+			native.printLog()
 		}()
-		fmt.Printf("  已启动 native PID=%d，管道 %s\n", cmd.Process.Pid, pipe)
+		fmt.Printf("  已启动 native PID=%d，管道 %s\n", native.cmd.Process.Pid, pipe)
 		time.Sleep(900 * time.Millisecond) // 等它把管道建起来
 	}
 
@@ -342,13 +397,29 @@ func main() {
 	case <-done:
 		fmt.Println("=== 结束 ===")
 		if failed {
-			os.Exit(1)
+			return 1
 		}
+		return 0
 	case <-time.After(time.Duration(timeout) * time.Second):
 		fmt.Printf("=== 超时（%d 秒）===\n", timeout)
 		fmt.Printf("卡在: %s\n", tr.get())
-		// 这里**不能**等 goroutine：它阻塞在不可中断的系统调用里。
-		// 直接退出，让操作系统回收。
-		os.Exit(2)
+		// 不能无限等阻塞在同步 syscall 里的诊断 goroutine；但必须先回收
+		// 自己启动的 native，否则 os.Exit 跳过 defer 会留下孤儿进程。
+		if native != nil {
+			fmt.Printf("  清理 native（宽限 %.1f 秒）…\n", nativeShutdownGrace.Seconds())
+			if err := native.stop(nativeShutdownGrace); err != nil {
+				fmt.Printf("  ✗ native 清理失败: %v\n", err)
+			} else {
+				fmt.Println("  ✓ native 已终止并回收")
+			}
+		}
+		// 杀掉 native 后，被它阻塞的句柄通常立刻返回；给很短的收尾窗口，
+		// 仍不等待不可中断调用无限挂住。
+		select {
+		case <-done:
+			fmt.Println("  · 阻塞中的诊断 goroutine 已返回")
+		case <-time.After(500 * time.Millisecond):
+		}
+		return 2
 	}
 }

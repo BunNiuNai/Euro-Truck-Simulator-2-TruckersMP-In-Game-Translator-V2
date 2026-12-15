@@ -497,6 +497,42 @@ void testEdgeCases(tn::Session& s, bool& stop) {
     check(wrong.displayInt("y", -1) >= 0, "未给坐标时应自动居中（Y 非负）");
 }
 
+void testWebViewVisibilityMessages(tn::Session& s, bool& stop) {
+    // 不提供 url：只验证窗口/WebViewHost 的显隐请求协调，不依赖 WebView2 Runtime。
+    Reply create = send(s, req("display.create", 61,
+                               "{\"width\":320,\"height\":220,\"visible\":false}"),
+                        stop);
+    check(create.boolean("ok"), "隐藏创建应成功");
+    check(!s.window.isVisible(), "visible:false 时宿主窗口应隐藏");
+
+    // 热键呼出在 Go 侧走 FocusWindow -> window.focus，不会先发 display.visible。
+    // 这条消息必须同时恢复宿主与 WebViewHost 的可见请求。
+    Reply focus = send(s, req("window.focus", 62, "{}"), stop);
+    check(focus.boolean("ok"), "window.focus 应成功");
+    check(s.window.isVisible(), "window.focus 后宿主窗口应可见");
+    check(s.webview.desiredVisible(), "window.focus 必须同步恢复 WebViewHost 的显示请求");
+
+    Reply hide = send(s, req("display.visible", 63, "{\"visible\":false}"), stop);
+    check(hide.boolean("ok"), "display.visible(false) 应成功");
+    check(!s.window.isVisible(), "display.visible(false) 后宿主应隐藏");
+    check(!s.webview.desiredVisible(), "display.visible(false) 应同步隐藏 WebViewHost");
+
+    Reply show = send(s, req("display.visible", 64, "{\"visible\":true}"), stop);
+    check(show.boolean("ok"), "display.visible(true) 应成功");
+    check(s.window.isVisible(), "display.visible(true) 后宿主应显示");
+    check(s.webview.desiredVisible(), "display.visible(true) 应同步显示 WebViewHost");
+
+    // display.create 会关闭旧 WebView/销毁旧窗并重建；新绑定的请求状态不能
+    // 沿用先前 hide 留下的 false，否则重建后一直不可见。
+    send(s, req("display.visible", 65, "{\"visible\":false}"), stop);
+    Reply recreate = send(s, req("display.create", 66,
+                                 "{\"width\":320,\"height\":220,\"visible\":true}"),
+                          stop);
+    check(recreate.boolean("ok"), "重建命令应成功");
+    check(s.webview.desiredVisible(), "display.create 重建后应重新请求显示");
+    check(s.window.isVisible(), "重建且 visible:true 时宿主应可见");
+}
+
 void testCleanup(tn::Session& s) {
     check(s.window.destroy(), "销毁窗口");
     check(!s.window.valid(), "销毁后句柄失效");
@@ -532,6 +568,7 @@ int main() {
         testThemeSet(session, stop);
         testReplay(session, stop);
         testEdgeCases(session, stop);
+        testWebViewVisibilityMessages(session, stop);
         testCleanup(session);
     } else {
         skip("无交互式桌面会话，跳过全部窗口相关断言");

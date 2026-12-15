@@ -48,20 +48,26 @@ const hotkeyText = computed(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  background: var(--layer-card);
-  padding: 2px 10px 3px;
+  gap: 10px;
+  background: transparent;
+  border-top: 1px solid var(--overlay-panel-border);
+  padding: 5px 12px 6px;
 }
 
 .stats {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  gap: 6px;
 }
 
 .pair {
   display: inline-flex;
   align-items: baseline;
-  gap: 2px;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--overlay-kbd-bg);
+  white-space: nowrap;
 }
 
 /* ⚠️ 字号单位换算：V1 是 tkinter，字号单位是**磅**（96dpi 下 1pt = 4/3 px）。
@@ -71,25 +77,30 @@ const hotkeyText = computed(() => {
 .shortcuts {
   font-size: 11px;
   color: var(--text-secondary);
+  text-shadow: var(--overlay-text-shadow);
 }
 
 .label {
-  font-size: 12px;
+  font-size: 10.5px;
 }
 
 .num {
-  font-size: 12px;
-  font-weight: bold;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--accent);
 }
 
 .shortcuts {
   display: flex;
-  gap: 4px;
+  align-items: center;
+  gap: 5px;
   flex: none;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .sep {
-  opacity: 0.5;
+  opacity: 0.38;
 }
 </style>

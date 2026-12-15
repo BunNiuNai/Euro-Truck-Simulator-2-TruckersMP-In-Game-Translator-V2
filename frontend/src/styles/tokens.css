@@ -13,13 +13,10 @@
  * 但**消息语义色必须保留**：译文金、玩家名蓝、自己绿、错误红是信息载体
  * （读者靠颜色区分消息类型），不是装饰。浅色主题下它们被压深以保证对比度。
  *
- * ══ 为什么底色是半透明的 ═════════════════════════════════════
- * native 层已经给窗口应用了 Mica/Acrylic 材质（真机验证生效）。若 CSS 用
- * 不透明纯黑，就会把材质**完全盖住**，applyBlur 等于白做。
- * 所以底色带 alpha，让材质透出来——这也正是 Win11 Acrylic 窗口的做法。
- *
- * alpha 值由配置的 window_opacity 驱动。V1 用 Win32 的 -alpha 实现透明度，
- * 其注释里提到会有拖影；CSS 透明度没有这个问题。
+ * ══ 半透明只属于背景 ═════════════════════════════════════
+ * 设置页使用不透明的 --layer-bg；悬浮窗自己的渐变背景由 --overlay-* 组成，
+ * 只有这些背景层读取 --window-alpha。文字、描边、进度等保持实色，绝不把
+ * window_opacity 交给 Win32 的整窗 alpha（那会把文字和游戏背景一起洗淡）。
  */
 
 :root {
@@ -39,8 +36,9 @@
      这条标题带由原生接管拖拽，里面的控件收不到鼠标事件。 */
   --caption-height: 32px;
 
-  /* 底色不透明度，由配置的 window_opacity 注入（见 useTheme.ts） */
+  /* 仅悬浮窗背景层的不透明度，由配置的 window_opacity 注入（useTheme.ts） */
   --window-alpha: 0.85;
+  --overlay-radius: 10px;
 
   /* ── 动效（Fluent motion）── */
   --motion-fast: 120ms cubic-bezier(0, 0, 0, 1);
@@ -58,14 +56,14 @@
   --accent-pressed: #4ab8e8;
   --accent-on: #000000; /* 强调色之上的文字色 */
 
-  --layer-solid: #202020; /* 无材质时的兜底实色 */
-  --layer-bg: rgba(32, 32, 32, var(--window-alpha));
+  --layer-solid: #181b23; /* 设置页与不支持透明时的兜底实色 */
+  --layer-bg: var(--layer-solid);
   --layer-card: rgba(255, 255, 255, 0.0512);
   --layer-card-hover: rgba(255, 255, 255, 0.0837);
   --layer-control: rgba(255, 255, 255, 0.0605);
   --layer-control-hover: rgba(255, 255, 255, 0.0837);
   --layer-control-pressed: rgba(255, 255, 255, 0.0326);
-  --layer-flyout: #2c2c2c; /* 浮出层用实色，避免与下方内容糊在一起 */
+  --layer-flyout: #1c2230; /* 浮出层用实色，避免与下方内容糊在一起 */
 
   --stroke: rgba(255, 255, 255, 0.0698);
   --stroke-strong: rgba(255, 255, 255, 0.12);
@@ -87,6 +85,22 @@
   --msg-system: rgba(255, 255, 255, 0.544);
   --msg-timestamp: rgba(255, 255, 255, 0.363);
   --msg-rule: rgba(255, 255, 255, 0.12);
+
+  /* 悬浮窗「深海玻璃」配色：深蓝底 + 随强调色变化的柔光，不再是一层灰雾。
+     背景 RGB 三元组供 rgb(var(--x) / var(--window-alpha)) 控制透明度。 */
+  --overlay-bg-start: 24, 35, 58;
+  --overlay-bg-end: 9, 14, 27;
+  --overlay-border: rgba(151, 194, 255, 0.2);
+  --overlay-inner-highlight: rgba(255, 255, 255, 0.1);
+  --overlay-shadow: rgba(0, 0, 0, 0.46);
+  --overlay-panel: rgba(255, 255, 255, 0.045);
+  --overlay-panel-hover: rgba(255, 255, 255, 0.075);
+  --overlay-panel-border: rgba(255, 255, 255, 0.075);
+  --overlay-input-bg: rgba(4, 9, 20, 0.34);
+  --overlay-input-bg-focus: rgba(4, 9, 20, 0.5);
+  --overlay-kbd-bg: rgba(255, 255, 255, 0.065);
+  --overlay-top-highlight: rgba(255, 255, 255, 0.16);
+  --overlay-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
 /* ══ Win11 浅色 ════════════════════════════════════════════ */
@@ -99,8 +113,8 @@
   --accent-pressed: #003e7a;
   --accent-on: #ffffff;
 
-  --layer-solid: #f3f3f3;
-  --layer-bg: rgba(243, 243, 243, var(--window-alpha));
+  --layer-solid: #f3f6fb;
+  --layer-bg: var(--layer-solid);
   --layer-card: rgba(255, 255, 255, 0.7);
   --layer-card-hover: rgba(255, 255, 255, 0.9);
   --layer-control: rgba(255, 255, 255, 0.7);
@@ -128,4 +142,19 @@
   --msg-system: rgba(0, 0, 0, 0.6063);
   --msg-timestamp: rgba(0, 0, 0, 0.4458);
   --msg-rule: rgba(0, 0, 0, 0.1);
+
+  /* 浅色主题的「晨雾玻璃」：冷白到淡蓝的渐变，配白色柔光仍保留层次。 */
+  --overlay-bg-start: 249, 252, 255;
+  --overlay-bg-end: 222, 233, 249;
+  --overlay-border: rgba(35, 78, 132, 0.2);
+  --overlay-inner-highlight: rgba(255, 255, 255, 0.8);
+  --overlay-shadow: rgba(19, 41, 72, 0.24);
+  --overlay-panel: rgba(255, 255, 255, 0.48);
+  --overlay-panel-hover: rgba(255, 255, 255, 0.7);
+  --overlay-panel-border: rgba(31, 69, 116, 0.11);
+  --overlay-input-bg: rgba(255, 255, 255, 0.58);
+  --overlay-input-bg-focus: rgba(255, 255, 255, 0.86);
+  --overlay-kbd-bg: rgba(18, 49, 88, 0.07);
+  --overlay-top-highlight: rgba(255, 255, 255, 0.82);
+  --overlay-text-shadow: 0 1px 0 rgba(255, 255, 255, 0.45);
 }

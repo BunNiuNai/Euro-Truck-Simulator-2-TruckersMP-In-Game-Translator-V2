@@ -17,6 +17,7 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { api, ApiError } from '../api/client'
 import { appendSent, appendSystem } from '../composables/useMessages'
+import { fontSizeToPx } from '../composables/messageModel'
 
 const props = defineProps<{
   sendHotkey: string
@@ -55,9 +56,13 @@ function setHint(t: string, level: typeof hintLevel.value = 'info'): void {
 
   if (hintTimer !== undefined) window.clearTimeout(hintTimer)
   // 空串表示「回到默认的 {热键} 呼出」，不需要定时器
-  if (t === '') return
+  if (t === '') {
+    hintLevel.value = 'info'
+    return
+  }
   hintTimer = window.setTimeout(() => {
     hintText.value = ''
+    hintLevel.value = 'info'
     hintTimer = undefined
   }, HINT_RESET_MS)
 }
@@ -79,7 +84,19 @@ function formatHotkey(raw: string): string {
  * ⚠️ V1 的 `cfg.font_size` 是 tkinter 的**磅**（96dpi 下 1pt = 4/3 px），
  * 直接当 px 用会小掉四分之一。V1 overlay.py:321 用的就是这个值。
  */
-const entrySize = computed(() => `${Math.round((props.fontSize * 4) / 3)}px`)
+const entrySize = computed(() => fontSizeToPx(props.fontSize))
+
+const hotkeyHint = computed(() => {
+  const hotkey = formatHotkey(props.sendHotkey)
+  return hotkey ? `${hotkey} 呼出` : '未设置呼出热键'
+})
+
+const visibleHint = computed(() => hintText.value || hotkeyHint.value)
+
+/** 输入框 title 与 disabled/aria-busy 同步，发送中不能仍提示“Enter 发送”。 */
+const inputTitle = computed(() =>
+  sending.value ? '正在翻译并发送，请稍候' : 'Enter 发送，Esc 清空并收起输入',
+)
 
 /** 聚焦输入框。热键唤起时调用。 */
 function focus(): void {  input.value?.focus()
@@ -161,7 +178,10 @@ function applyOutcome(
       break
 
     default:
-      setHint(' 未知状态 ', 'dim')
+      // 后端出现前端不认识的 result 时不能丢掉用户输入：按未确认处理，
+      // 回填原文并提示检查游戏内状态，避免一次未知响应造成“白打一段字”。
+      refill(chinese)
+      setHint(' 发送结果未知，请检查游戏内状态 ', 'warn')
   }
 }
 
@@ -187,7 +207,7 @@ defineExpose({ focus, clearAndBlur, submit })
 </script>
 
 <template>
-  <div class="input-area">
+  <div class="input-area" role="group" aria-label="消息输入区" :aria-busy="sending">
     <div class="row">
       <input
         ref="input"
@@ -196,10 +216,22 @@ defineExpose({ focus, clearAndBlur, submit })
         type="text"
         :style="{ fontSize: entrySize }"
         :disabled="sending"
+        :aria-busy="sending"
+        aria-label="输入要翻译并发送的消息"
+        aria-describedby="input-hint"
+        :title="inputTitle"
         @keydown.enter.prevent="onEnter"
         @keydown.esc.prevent="clearAndBlur"
       />
-      <span class="hint" :class="hintLevel">{{ hintText || `${formatHotkey(sendHotkey)} 呼出` }}</span>
+      <span
+        id="input-hint"
+        class="hint"
+        :class="hintLevel"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        :title="visibleHint"
+      >{{ visibleHint }}</span>
     </div>
   </div>
 </template>
@@ -207,26 +239,40 @@ defineExpose({ focus, clearAndBlur, submit })
 <style scoped>
 .input-area {
   flex: none;
-  background: var(--layer-card);
-  padding: 2px 10px;
+  padding: 5px 10px 7px;
+  background: linear-gradient(180deg, transparent, var(--overlay-panel));
 }
 
 .row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .entry {
   flex: 1 1 auto;
   min-width: 0;
-  background: var(--layer-control);
+  background: var(--overlay-input-bg);
   color: var(--text);
-  border: none;
-  outline: none;
-  padding: 4px 6px;
+  border: 1px solid var(--overlay-panel-border);
+  border-radius: 8px;
+  padding: 5px 9px;
   font-family: inherit;
   caret-color: var(--text);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.1);
+  transition:
+    background var(--motion-fast),
+    border-color var(--motion-fast),
+    box-shadow var(--motion-fast);
+}
+
+.entry:focus {
+  outline: none;
+  background: var(--overlay-input-bg-focus);
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent),
+    inset 0 1px 2px rgba(0, 0, 0, 0.1);
 }
 
 .entry:disabled {
@@ -237,21 +283,24 @@ defineExpose({ focus, clearAndBlur, submit })
   flex: none;
   /* V1 overlay.py:329 的 send_hint 是 9pt → 12px */
   font-size: 12px;
+  font-weight: 500;
+  padding: 0 2px;
   color: var(--text-secondary);
+  text-shadow: var(--overlay-text-shadow);
 }
 
 /* 状态提示配色沿用 V1 的语义：成功绿、未确认黄、失败红。
    色值取主题 token，不写死——D1 那条「三套品牌色并存」就是写死色值造成的。 */
 .hint.ok {
-  color: var(--success, #6a9955);
+  color: var(--ok);
 }
 
 .hint.warn {
-  color: var(--warn, #dcdcaa);
+  color: var(--warn);
 }
 
 .hint.error {
-  color: var(--msg-error, #f48771);
+  color: var(--msg-error);
 }
 
 .hint.dim {

@@ -11,21 +11,28 @@
  * 各自从 Go 拉取、各自订阅 SSE。设置保存后由 Go 广播 config.reloaded，
  * 悬浮窗据此重新拉配置——这是两个窗口之间唯一的同步途径。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef } from 'vue'
 import { ApiError } from '../api/client'
 import { onEvent, onResync } from '../composables/useEvents'
 import { currentConfig, loadConfig, reloadConfig, saveConfig, useConfig } from '../composables/useConfig'
 import { showNotice, useNotice } from '../composables/useNotice'
 import { refreshHealth, useHealth } from '../composables/useHealth'
-import type { Envelope } from '../api/types'
+import type { AppConfig, Envelope } from '../api/types'
 import ApiTab from './tabs/ApiTab.vue'
 import HotkeysTab from './tabs/HotkeysTab.vue'
 import AppearanceTab from './tabs/AppearanceTab.vue'
 import LogsTab from './tabs/LogsTab.vue'
 import AdTab from './tabs/AdTab.vue'
 import Credits from './components/Credits.vue'
+import {
+  validateConfig,
+  type ConfigIssue,
+  type FormValidator,
+  type SettingsTabKey,
+  type ValidatorRegistry,
+} from './validation'
 
-type TabKey = 'api' | 'hotkeys' | 'appearance' | 'logs' | 'ad'
+type TabKey = SettingsTabKey
 
 /** 导航项。图标码位来自 Segoe Fluent Icons，字体缺失时退化为空白。 */
 const navItems: Array<{ key: TabKey; label: string; icon: string; desc: string }> = [
@@ -37,11 +44,49 @@ const navItems: Array<{ key: TabKey; label: string; icon: string; desc: string }
 ]
 
 const active = ref<TabKey>('api')
-const { config, saving, dirty } = useConfig()
+const { config, loading, saving, dirty } = useConfig()
 const { notice } = useNotice()
 const { health } = useHealth()
 
 const activeItem = computed(() => navItems.find((i) => i.key === active.value))
+
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+
+// ── 校验 ──
+// 纯配置校验 + 各 tab 的本地校验（例如 AppearanceTab 的强调色草稿在非法时
+// 根本不会写进配置）。同一字段只保留第一条错误，保存时聚焦到对应控件。
+const validators = shallowRef<FormValidator[]>([])
+provide<ValidatorRegistry>('settings-validators', {
+  register(validator: FormValidator): () => void {
+    validators.value = [...validators.value, validator]
+    return () => {
+      validators.value = validators.value.filter((item) => item !== validator)
+    }
+  },
+})
+
+const issues = computed<ConfigIssue[]>(() => {
+  const cfg = config.value
+  if (!cfg) return []
+  const byField = new Map<keyof AppConfig, ConfigIssue>()
+  for (const issue of validateConfig(cfg)) byField.set(issue.field, issue)
+  for (const validator of validators.value) {
+    for (const issue of validator.validate()) {
+      if (!byField.has(issue.field)) byField.set(issue.field, issue)
+    }
+  }
+  return [...byField.values()]
+})
+
+async function focusIssue(issue: ConfigIssue): Promise<void> {
+  if (issue.tab !== active.value) active.value = issue.tab
+  await nextTick()
+  const el = document.getElementById(issue.focusId)
+  if (el && 'focus' in el) {
+    ;(el as HTMLElement).focus()
+    ;(el as HTMLElement).scrollIntoView?.({ block: 'nearest' })
+  }
+}
 
 /**
  * 保存。
@@ -51,12 +96,23 @@ const activeItem = computed(() => navItems.find((i) => i.key === active.value))
  */
 async function onSave(): Promise<void> {
   const cfg = currentConfig()
-  if (!cfg) return
+  if (!cfg || saving.value || loading.value) return
+  const firstIssue = issues.value[0]
+  if (firstIssue) {
+    showNotice(firstIssue.message, 'error', 5000)
+    await focusIssue(firstIssue)
+    return
+  }
   try {
     await saveConfig({ ...cfg })
-    showNotice('配置已保存', 'info', 2000)
+    if (dirty.value) {
+      // 保存期间 UI 仍在编辑：新改动没有被这次请求包含，仍处于未保存状态。
+      showNotice('配置已保存，但保存期间的新改动尚未保存', 'warn', 4000)
+    } else {
+      showNotice('配置已保存', 'info', 2000)
+    }
   } catch (e) {
-    const msg = e instanceof ApiError ? e.message : String(e)
+    const msg = e instanceof ApiError ? e.message : errorText(e)
     showNotice(`保存失败：${msg}`, 'error', 5000)
   }
 }
@@ -67,12 +123,14 @@ async function onSave(): Promise<void> {
  * 必须用 reloadConfig 而不是 loadConfig —— 后者会把「用户改过但没保存」的
  * 字段合并回来（见 useConfig.mergeDirty），那样「重新加载」等于什么都没做。
  */
-async function onReload(): Promise<void> {
+async function onReload(): Promise<boolean> {
   try {
     await reloadConfig()
     showNotice('已重新加载', 'info', 1500)
+    return true
   } catch (e) {
-    showNotice(`加载失败：${e instanceof Error ? e.message : String(e)}`, 'error', 5000)
+    showNotice(`加载失败：${errorText(e)}`, 'error', 5000)
+    return false
   }
 }
 
@@ -81,8 +139,8 @@ async function onReload(): Promise<void> {
  * V1 的 Cancel 是关掉对话框；V2 的设置是独立窗口，语义对应为「丢弃改动」。
  */
 async function onCancel(): Promise<void> {
-  await onReload()
-  showNotice('已放弃未保存的改动', 'info', 1500)
+  // reload 失败时不能提示「已放弃」——本地仍未保存的改动还在 config 里。
+  if (await onReload()) showNotice('已放弃未保存的改动', 'info', 1500)
 }
 
 // ── 事件 ──
@@ -112,20 +170,51 @@ function handleEvent(env: Envelope): void {
   }
 }
 
+// ── 初始化 / 重试 ──
+// loadConfig 失败过去被 Promise.allSettled 静默吞掉，界面会停在“加载配置中…”；
+// 现在把配置加载失败显示出来，并提供重试。
+const loadError = ref('')
+const booted = ref(false)
+
 async function resync(): Promise<void> {
-  await Promise.allSettled([loadConfig(), refreshHealth()])
+  const [configResult] = await Promise.allSettled([loadConfig(), refreshHealth()])
+  if (configResult.status === 'rejected') {
+    loadError.value = `加载配置失败：${errorText(configResult.reason)}`
+  } else {
+    loadError.value = ''
+  }
+}
+
+async function retryLoad(): Promise<void> {
+  if (loading.value) return
+  loadError.value = ''
+  await resync()
+  booted.value = true
 }
 
 onMounted(async () => {
   disposers.push(onEvent(handleEvent))
   disposers.push(onResync(resync))
-  await resync()
+  window.addEventListener('beforeunload', onBeforeUnload)
+  try {
+    await resync()
+  } finally {
+    booted.value = true
+  }
 })
 
 onBeforeUnmount(() => {
   for (const d of disposers) d()
   disposers.length = 0
+  window.removeEventListener('beforeunload', onBeforeUnload)
 })
+
+/** 有未保存改动或保存请求在途时，关闭窗口要让浏览器/宿主给出确认。 */
+function onBeforeUnload(event: BeforeUnloadEvent): void {
+  if (!dirty.value && !saving.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
 
 /** 顶部状态摘要：目标语言、Provider 数、native 是否在线。 */
 const summary = computed(() => {
@@ -149,12 +238,14 @@ const summary = computed(() => {
 
     <div class="body">
       <!-- 左侧导航 -->
-      <nav class="nav">
+      <nav class="nav" aria-label="设置分类">
         <button
           v-for="item in navItems"
           :key="item.key"
+          type="button"
           class="nav-item"
           :class="{ active: active === item.key }"
+          :aria-current="active === item.key ? 'page' : undefined"
           @click="active = item.key"
         >
           <span class="indicator" />
@@ -168,7 +259,19 @@ const summary = computed(() => {
 
       <!-- 右侧内容 -->
       <main class="content">
-        <div v-if="!config" class="loading">加载配置中…</div>
+        <div v-if="!config" class="loading-state">
+          <template v-if="loadError">
+            <p class="load-error" role="alert">{{ loadError }}</p>
+            <button type="button" class="btn" :disabled="loading" @click="retryLoad">
+              {{ loading ? '重试中…' : '重试' }}
+            </button>
+          </template>
+          <p v-else-if="loading || !booted" class="loading" role="status">加载配置中…</p>
+          <template v-else>
+            <p class="load-error" role="alert">配置尚未加载，请重试。</p>
+            <button type="button" class="btn" :disabled="loading" @click="retryLoad">重试</button>
+          </template>
+        </div>
         <template v-else>
           <h2 class="page-title">{{ activeItem?.label }}</h2>
           <!-- 各 tab 里的「改了哪些字段」由 useConfig 的 patchConfig 直接登记，
@@ -186,14 +289,30 @@ const summary = computed(() => {
 
     <!-- 底部操作条 -->
     <footer class="foot">
-      <span v-if="notice" class="notice" :class="notice.level">{{ notice.text }}</span>
-      <span v-else-if="dirty" class="state dirty">有未保存的改动</span>
-      <span v-else class="state">已同步</span>
+      <div
+        class="status"
+        :role="notice && notice.level === 'error' ? 'alert' : 'status'"
+        :aria-live="notice && notice.level === 'error' ? 'assertive' : 'polite'"
+        aria-atomic="true"
+      >
+        <span v-if="notice" class="notice" :class="notice.level">{{ notice.text }}</span>
+        <span v-else-if="dirty" class="state dirty">有未保存的改动</span>
+        <span v-else class="state">已同步</span>
+      </div>
 
       <div class="actions">
         <!-- V1 是「Cancel / 取消」+「Save / 保存」两个按钮 -->
-        <button class="btn" :disabled="saving || !dirty" @click="onCancel">Cancel / 取消</button>
-        <button class="btn primary" :disabled="saving || !dirty" @click="onSave">
+        <button type="button" class="btn" :disabled="saving || loading || !dirty" @click="onCancel">
+          Cancel / 取消
+        </button>
+        <!-- 非法本地草稿（如强调色）还没进配置、dirty 仍为 false；此时保存按钮
+             仍要可点，点下去统一校验并聚焦首个错误。 -->
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="saving || loading || (!dirty && issues.length === 0)"
+          @click="onSave"
+        >
           {{ saving ? '保存中…' : 'Save / 保存' }}
         </button>
       </div>
@@ -343,6 +462,25 @@ h1 {
   padding: 20px 0;
 }
 
+.loading-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 0;
+}
+
+.loading-state .loading {
+  padding: 0;
+}
+
+.load-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--msg-error);
+}
+
 /* ── 底部操作条 ── */
 .foot {
   flex: none;
@@ -365,6 +503,11 @@ h1 {
 
 .notice {
   font-size: 12px;
+}
+
+.status {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .notice.error {

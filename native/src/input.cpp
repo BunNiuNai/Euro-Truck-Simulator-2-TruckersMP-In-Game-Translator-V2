@@ -221,6 +221,9 @@ SendResult InputSender::sendChatMessage(const SendRequest& req) {
 
     // 1) 先保存剪贴板——失败不算致命，只是最后不恢复而已
     std::wstring oldClip = getClipboardText();
+    const auto restoreClipboard = [&]() {
+        if (!oldClip.empty()) setClipboardText(oldClip);
+    };
 
     const int delay = req.delayMs > 0 ? req.delayMs : 500;
 
@@ -234,6 +237,8 @@ SendResult InputSender::sendChatMessage(const SendRequest& req) {
 
     // 3) 写入剪贴板
     if (!setClipboardText(req.text)) {
+        // EmptyClipboard 可能已经执行但分配/SetClipboardData 失败；尽量把用户的旧文本还原。
+        restoreClipboard();
         return SendResult::failure("写入剪贴板失败（可能被其他程序占用）");
     }
 
@@ -248,17 +253,21 @@ SendResult InputSender::sendChatMessage(const SendRequest& req) {
     //
     // 这类错误特别难查：按键序列"执行成功"了（每个 SendInput 都返回成功）、
     // 日志里也没有任何异常，只有真的盯着游戏窗口看才会发现进错了内容。
-    pressCombo(TN_MOD_CONTROL, kVKV, req.holdMs);
+    if (!pressCombo(TN_MOD_CONTROL, kVKV, req.holdMs)) {
+        restoreClipboard();
+        return SendResult::failure("模拟 Ctrl+V 粘贴失败——若游戏以管理员身份运行，请以同样权限运行本程序");
+    }
     sleepMs(delay);
 
     // 5) 回车发送
-    pressKey(VK_RETURN, req.holdMs);
+    if (!pressKey(VK_RETURN, req.holdMs)) {
+        restoreClipboard();
+        return SendResult::failure("模拟回车发送失败——消息可能未发出，请检查聊天框");
+    }
     sleepMs(delay);
 
     // 6) 恢复剪贴板（V1 放在 finally 里，这里成功路径也恢复）
-    if (!oldClip.empty()) {
-        setClipboardText(oldClip);
-    }
+    restoreClipboard();
     return SendResult::success();
 }
 

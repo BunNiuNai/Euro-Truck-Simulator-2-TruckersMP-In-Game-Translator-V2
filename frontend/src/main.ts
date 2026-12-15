@@ -39,6 +39,10 @@ function resolvePage(): PageName {
 }
 
 const page = resolvePage()
+// 主题/透明度监听在模块导入时已经启动，但页面样式要等到挂载后才绘制。
+// 先标出当前页面，让 base.css 只给设置页铺不透明底；悬浮窗的背景由自己的
+// 渐变层负责，且只改变背景的 alpha，不影响文字。
+document.documentElement.dataset.page = page
 document.title = page === 'settings' ? 'ETS2 Translator — 设置' : 'ETS2 Translator'
 
 // SSE 只订阅一次，由各状态模块分发给自己的处理器

@@ -107,6 +107,10 @@ std::vector<std::string> pumpMessages(tn::Session& session) {
             session.webview.setBounds(w, h);
         }
     }
+    // 宿主 HWND 的可见性也可能由本流程之外改变（WM_CLOSE 隐藏、系统恢复等）。
+    // 每轮按“显式请求 && 宿主真实可见”协调 controller；WebViewHost 缓存了上次
+    // put_IsVisible 的值，没有变化时不会重复调用 COM。
+    session.webview.syncVisibility();
 
     return fired;
 }

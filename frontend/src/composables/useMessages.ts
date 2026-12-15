@@ -17,12 +17,17 @@ import { readonly, ref } from 'vue'
 import { api } from '../api/client'
 import type { RenderedMessage } from '../api/types'
 import { onResync } from './useEvents'
-
-/** V1 config.json 的 max_messages 默认值 */
-const DEFAULT_MAX = 100
+import {
+  appendUniqueMessage,
+  DEFAULT_MAX_MESSAGES,
+  mergeMessageSnapshot,
+  nextLocalMessageId,
+  normalizeMaxMessages,
+  trimMessages,
+} from './messageModel'
 
 const messages = ref<RenderedMessage[]>([])
-let maxMessages = DEFAULT_MAX
+let maxMessages = DEFAULT_MAX_MESSAGES
 
 export function useMessages() {
   return {
@@ -31,27 +36,15 @@ export function useMessages() {
   }
 }
 
-/** 超出上限时从头部丢弃——V1 也是只显示最近的若干条。 */
-function trimToMax(list: RenderedMessage[]): RenderedMessage[] {
-  return list.length > maxMessages ? list.slice(list.length - maxMessages) : list
-}
-
 /**
  * 追加一条消息。
  *
- * 去重按 id：ingest 层的去重键是 speaker+text+timestamp，
- * 正常不会重复推送，但重连后前端可能收到与快照重叠的帧。
+ * 按列表内**全部 id** 去重，而不只是尾部；达到上限时立即裁剪并换成新数组，
+ * 这样即使最终条数不变，视图也能观测到尾部的替换。空 id 由纯函数补本地唯一 id。
  */
 export function appendMessage(msg: RenderedMessage): void {
-  const list = messages.value
-  if (msg.id && list.length > 0 && list[list.length - 1].id === msg.id) {
-    return
-  }
-
-  list.push(msg)
-  if (list.length > maxMessages) {
-    messages.value = trimToMax(list)
-  }
+  const next = appendUniqueMessage(messages.value, msg, maxMessages)
+  if (next !== messages.value) messages.value = next
 }
 
 /** 清空（切换日志文件/服务器时用）。 */
@@ -87,66 +80,10 @@ function mergeSnapshot(
   snapshot: readonly RenderedMessage[],
   preRequest: ReadonlySet<RenderedMessage>,
 ): void {
-  if (snapshot.length === 0) {
-    // 空快照什么都不做。真拿它去清列表是灾难：一次空响应当场抹掉用户
-    // 正在看的全部记录，而且再也拿不回来。
-    return
-  }
-
-  const current = messages.value
-
-  if (current.length === 0) {
-    messages.value = trimToMax(snapshot.slice())
-    return
-  }
-
-  /** 快照里每个 id 的位次，用来当插入锚点 */
-  const order = new Map<string, number>()
-  snapshot.forEach((m, i) => {
-    if (m.id) order.set(m.id, i)
-  })
-
-  const seen = new Set<string>()
-  for (const m of current) if (m.id) seen.add(m.id)
-
-  const merged = current.slice()
-  let inserted = 0
-
-  snapshot.forEach((msg, k) => {
-    // 空 id 无法判断「是不是已经在列表里」。这种消息后端不会发（一定带
-    // ingest 去重键或 sys-<纳秒>），真出现了宁可少这一条——插进去的话，
-    // 之后每一轮 resync 都会再插一份，列表会一轮长一条。
-    if (!msg.id || seen.has(msg.id)) return
-
-    let at = merged.length
-    for (let i = 0; i < merged.length; i++) {
-      const m = merged[i]
-      const pos = order.get(m.id)
-      // 锚点 = 第一条能确定「比快照第 k 条更靠后」的条目，只有两种：
-      //   · 它在快照里、位次 > k —— 直接可比；
-      //   · 它不在快照里，但**快照请求之后**才进的列表 —— 那它比快照还新
-      //     （本地插入的 (Sent)/System、以及请求在飞的时候 SSE 推过来的帧）。
-      //
-      // 不在快照里、请求之前就在列表里的条目**不能**当锚点：快照是请求之后
-      // 才在后端拍的，那种条目只可能是「比快照窗口更老」。若把它当成更新的，
-      // 断线久了（列表里全是旧消息、快照全是新的）时补回来的消息会被插到旧
-      // 消息前面，再被 maxMessages 从尾部整段裁掉——用户一条新消息都看不到，
-      // 而且下一轮 resync 还是同样的结果，永远回不到正确的状态。
-      if ((pos !== undefined && pos > k) || (pos === undefined && !preRequest.has(m))) {
-        at = i
-        break
-      }
-    }
-
-    merged.splice(at, 0, msg)
-    seen.add(msg.id)
-    inserted++
-  })
-
-  // 一条都没补上就别赋值：换掉数组引用会让整个列表重渲染，
-  // 用户正在往回翻的时候白白闪一下。
-  if (inserted === 0) return
-  messages.value = trimToMax(merged)
+  // 空快照不清列表；重复 id 去重、缺失条目按快照位次补洞、立即裁剪，
+  // 全部在纯函数里完成（见 messageModel.ts 的 mergeMessageSnapshot 说明）。
+  const next = mergeMessageSnapshot(messages.value, snapshot, preRequest, maxMessages)
+  if (next !== messages.value) messages.value = next
 }
 
 /**
@@ -183,7 +120,7 @@ export function appendSent(chinese: string, english: string): void {
   const now = new Date()
   const p = (n: number) => String(n).padStart(2, '0')
   appendMessage({
-    id: '',
+    id: nextLocalMessageId(),
     speaker: '(Sent)',
     original: english,
     translated: chinese,
@@ -212,7 +149,7 @@ export function appendSystem(text: string, detail: string): void {
   const now = new Date()
   const p = (n: number) => String(n).padStart(2, '0')
   appendMessage({
-    id: '',
+    id: nextLocalMessageId(),
     speaker: 'System',
     original: detail,
     translated: text,
@@ -230,7 +167,12 @@ export function appendSystem(text: string, detail: string): void {
 
 /** 由配置同步上限。 */
 export function setMaxMessages(n: number): void {
-  if (n > 0) maxMessages = n
+  if (!Number.isFinite(n) || n < 1) return
+  const nextMax = normalizeMaxMessages(n)
+  if (nextMax === maxMessages) return
+  maxMessages = nextMax
+  const trimmed = trimMessages(messages.value, maxMessages)
+  if (trimmed !== messages.value) messages.value = trimmed
 }
 
 // ── 副作用：把「对齐快照」挂进 resync 流程 ────────────────────

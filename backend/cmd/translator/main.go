@@ -37,8 +37,8 @@ import (
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/config"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/debuglog"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/dictionary"
-	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/embedded"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/domain"
+	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/embedded"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/engine"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/hotkeys"
 	"github.com/BunNiuNai/ets2-translator-v2/backend/internal/ingest/chatlog"
@@ -100,6 +100,31 @@ func (p providerLLM) Call(ctx context.Context, text string) (string, string, str
 		return "", "", "", err
 	}
 	return res.Translated, res.Provider, res.Model, nil
+}
+
+// CacheScope 把影响译文的完整 Provider 配置（含端点、模型、目标语言）纳入
+// 译文缓存键；设置热重载后旧配置的结果不会命中新配置。
+func (p providerLLM) CacheScope(target string) string {
+	return p.c.CacheScope(target)
+}
+
+// CallScoped 同时返回本次竞速所用的配置快照域和实际胜出的 Provider/模型。
+// 未配置 Provider 的占位不是译文，明确标为不可缓存、不可计入成功统计。
+func (p providerLLM) CallScoped(ctx context.Context, text string) (engine.CallResult, error) {
+	if p.c.EnabledCount() == 0 {
+		if p.failWhenUnconfigured {
+			return engine.CallResult{}, errNoProvider
+		}
+		return engine.CallResult{Translated: "〔未配置 Provider〕", Provider: "STUB", Cacheable: false}, nil
+	}
+	res, err := p.c.Translate(ctx, text)
+	if err != nil {
+		return engine.CallResult{}, err
+	}
+	return engine.CallResult{
+		Translated: res.Translated, Provider: res.Provider, Model: res.Model,
+		Target: res.Target, Scope: res.Scope, Cacheable: true,
+	}, nil
 }
 
 // providerAdmin 把 providers.Client 适配成 api.ProviderTester。
@@ -293,8 +318,8 @@ type app struct {
 	// 实际没生效，这种「静默不生效」比报错难查得多。
 	llmClient     *providers.Client
 	sendLLMClient *providers.Client
-	resDir string
-	logDir string
+	resDir        string
+	logDir        string
 	// keymap 是统一的热键解析表（缺陷 D7 的修复：V1 有四处解析器）。
 	// native 侧不解析热键，收到的就是这里解析好的 VK/Mods。
 	keymap *hotkeys.Keymap
@@ -303,8 +328,9 @@ type app struct {
 // extractEmbeddedNative 把内嵌的 native 可执行文件解出来，返回它的路径。
 //
 // 解到**数据目录**（`<configDir>/native/`）而不是临时目录：
-//   · 临时目录里的东西可能被清理工具顺手删掉，而 native 是常驻进程；
-//   · 每次启动都往 temp 写一份几 MB 的 exe 纯属白费磁盘和 IO。
+//
+//	· 临时目录里的东西可能被清理工具顺手删掉，而 native 是常驻进程；
+//	· 每次启动都往 temp 写一份几 MB 的 exe 纯属白费磁盘和 IO。
 //
 // 只在**内容**不同时才重写。
 //
@@ -434,10 +460,10 @@ func hasModifier(combo string) bool {
 // 呼出输入栏）；`copy_hotkey` / `enter_hotkey` 在 V1 里只被设置界面采集，
 // **从未注册**。V2 曾经把三个都注册了，代价是抢走用户的系统按键：
 //
-//   · `send` 绑在 `cfg.EnterHotkey`（就是游戏里提交聊天的那个**裸回车**）——
-//     注册成功后用户**在游戏里按回车毫无反应**，而且看不出是翻译器干的。
-//   · `copy` 绑在 `cfg.CopyHotkey`（默认 ctrl+c）——那会在**所有程序**里
-//     把 Ctrl+C 截走，复制粘贴全废。
+//	· `send` 绑在 `cfg.EnterHotkey`（就是游戏里提交聊天的那个**裸回车**）——
+//	  注册成功后用户**在游戏里按回车毫无反应**，而且看不出是翻译器干的。
+//	· `copy` 绑在 `cfg.CopyHotkey`（默认 ctrl+c）——那会在**所有程序**里
+//	  把 Ctrl+C 截走，复制粘贴全废。
 //
 // 再加一道保险：**不带修饰键的组合一律不注册**。这是硬性约束，不是偏好——
 // `RegisterHotKey` 是**独占**而不是监听，注册成功之后那个键在任何程序里
@@ -750,6 +776,9 @@ func bootstrap() *app {
 		SystemPrompt: func(target string) string {
 			return engine.ReceiveSystemPrompt(target, dict.PromptMapping())
 		},
+		PromptFor: func(target, input string) string {
+			return engine.ReceivePromptFor(target, dict.PromptMapping(), input)
+		},
 		Logf: func(level, module, msg string) {
 			switch level {
 			case "WARN":
@@ -822,9 +851,10 @@ func bootstrap() *app {
 	}
 	{
 		sendClient = providers.New(providers.Options{
-			Providers:    cfg.LLMProviders,
-			Target:       sendTarget,
-			SystemPrompt: func(target string) string { return engine.SendSystemPrompt(target) },
+			Providers:       cfg.LLMProviders,
+			Target:          sendTarget,
+			AllowSameOutput: true,
+			SystemPrompt:    func(target string) string { return engine.SendSystemPrompt(target) },
 			Logf: func(level, module, msg string) {
 				switch level {
 				case "WARN":
@@ -843,7 +873,7 @@ func bootstrap() *app {
 		padmin:        providerAdmin{c: client},
 		llmClient:     client,
 		sendLLMClient: sendClient,
-		resDir: resDir, logDir: logDir,
+		resDir:        resDir, logDir: logDir,
 		keymap: km,
 	}
 }
@@ -1137,7 +1167,8 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 			defer cancel()
 			return a.sendEngine.Translate(ctx, text)
 		},
-		Native: ops,
+		TargetLanguage: func() string { return a.sendEngine.TargetLanguage() },
+		Native:         ops,
 		Confirm: func(text string) bool {
 			return confirmer.Wait(text, compose.DefaultTimeout)
 		},
@@ -1193,25 +1224,12 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 	if a.cfg.WinH > 0 {
 		disp.Height = a.cfg.WinH
 	}
-	// ⚠️ 这里**故意不把 window_opacity 交给 native**，固定发 1.0。
-	//
-	// ⚠️ 这一段的旧结论是错的，而且代码与注释互相矛盾：
-	// 注释写着「统一由前端承担（--window-alpha 直接取 window_opacity）」，
-	// 但**前端从来没有用过那个变量**——整个前端只有各元素自己的 opacity 规则，
-	// 没有一处读 window_opacity。于是 native 被写死 1.0、CSS 也没做，
-	// `window_opacity` 这个设置**完全不生效**：悬浮窗是一块不透明的板子，
-	// 用户完全看不到身后的游戏，外观页那个滑块调了也没反应。
-	//
-	// 现在按 V1 的做法来：**native 的窗口级 alpha = cfg.WindowOpacity**。
-	// V1 用的就是 tkinter 的 `-alpha`（整个窗口一起透），用户调的就是这个语义。
-	// 前端不需要再叠一层——它本来就没叠，所以不存在"双重透明"。
-	opacity := a.cfg.WindowOpacity
-	if opacity <= 0 || opacity > 1 {
-		// 0 会让窗口彻底看不见（用户会以为程序没启动），
-		// 配置被改坏时回落到 V1 的默认值，而不是把一个全透明的窗口交出去。
-		opacity = 0.8
-	}
-	disp.Opacity = opacity
+	// native 窗口必须始终完全不透明。窗口级 alpha
+	// （WS_EX_LAYERED + SetLayeredWindowAttributes）会把 WebView 中的文字也一起
+	// 变淡；在低不透明度下，连游戏里的文字都会一起透出来。现在只由前端给悬浮窗
+	// 的背景渐变读取 cfg.WindowOpacity，文字保持实色，原生 Mica/Acrylic 也还有
+	// 可见的空间。display.opacity 字段保留给 native 通用 API/旧调用兼容。
+	disp.Opacity = 1.0
 	disp.ClickThrough = a.cfg.ClickThrough
 	disp.Visible = true
 
@@ -1234,24 +1252,24 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 
 	var err error
 	srv, err = api.New(api.Options{
-		Config:        a.cfg, // 共享同一个配置对象，避免两份副本互相覆盖
-		Addr:          addr,
-		ConfigPath:    filepath.Join(a.resDir, "config.json"),
-		PresetsPath:   filepath.Join(a.resDir, "providers.json"),
-		Log:           a.log,
-		Translator:    a.engine,
-		Providers:     a.padmin,
-		Ad:            adSender,
-		Clipboard:     sup,
-		WindowMove:    sup,
-		ManualSend:    composer,
-		RawSend:       rawSender{ops: ops},
+		Config:      a.cfg, // 共享同一个配置对象，避免两份副本互相覆盖
+		Addr:        addr,
+		ConfigPath:  filepath.Join(a.resDir, "config.json"),
+		PresetsPath: filepath.Join(a.resDir, "providers.json"),
+		Log:         a.log,
+		Translator:  a.engine,
+		Providers:   a.padmin,
+		Ad:          adSender,
+		Clipboard:   sup,
+		WindowMove:  sup,
+		ManualSend:  composer,
+		RawSend:     rawSender{ops: ops},
 		// 悬浮窗右键菜单的「Exit」走这里，与托盘菜单的「Quit」是同一条退出路径
 		// （V1 里两者也都最终调到 main.py:_shutdown）。
 		OnQuit: quit,
 		// 健康检查里的 nativeAlive 要如实反映连接状态——它以前是硬编码 false。
 		NativeAlive: func() bool { return sup.Status().Connected },
-		FrontendDir:   frontendDir,
+		FrontendDir: frontendDir,
 		// 单 EXE 打包时前端是内嵌的。**只有**没给 -frontend 时才用它：
 		// 开发期用 `-frontend ..\frontend\dist` 指向刚构建的产物，
 		// 那时内嵌的那份多半是上一次打包留下的旧版本，优先它只会让人
@@ -1306,15 +1324,8 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 				!errors.Is(err, native.ErrNotConnected) {
 				a.log.Warn("HOT", "更新热键失败: "+err.Error())
 			}
-			// 不透明度也要热应用。
-			//
-			// `display.create` 只在建窗时读一次 opacity，所以以前拖完滑块
-			// 必须重启才生效——用户看到的是「调了毫无反应」。这里下发的
-			// display.opacity 只改窗口级 alpha，不重建窗口，所以不闪。
-			if err := sup.SetOpacity(cfg.WindowOpacity); err != nil &&
-				!errors.Is(err, native.ErrNotConnected) {
-				a.log.Warn("UI", "应用窗口不透明度失败: "+err.Error())
-			}
+			// 不透明度由前端热读已提交配置并只调整悬浮窗背景层，不再下发整窗
+			// alpha；这里不调用 sup.SetOpacity，否则文字会和背景一起变淡。
 
 			// 主题变了要把窗口材质的深浅也切过去。
 			//

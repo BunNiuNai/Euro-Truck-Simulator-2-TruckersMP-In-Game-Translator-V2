@@ -77,8 +77,8 @@ func (b *Batcher) Run(
 	results chan<- domain.RenderedMessage,
 ) {
 	var (
-		batch    []domain.Event
-		timer    *time.Timer
+		batch []domain.Event
+		timer *time.Timer
 	)
 	stopTimer := func() {
 		if timer != nil {
@@ -96,17 +96,20 @@ func (b *Batcher) Run(
 
 		select {
 		case <-ctx.Done():
-			// V1 translator.py:323-326：收到 None（关闭）时把残余批次冲掉再退出。
-			b.flush(ctx, batch, results)
+			// 停止时不再冲刷：此时下游消费者也按同一 ctx 退出，继续用取消的 ctx
+			// 翻译既不能交付，反而会吞掉错误或把一个已取消请求包装成结果。
 			return
 
 		case <-deadline:
-			b.flush(ctx, batch, results)
+			if !b.flush(ctx, batch, results) {
+				return
+			}
 			batch = nil
 			stopTimer()
 
 		case ev, ok := <-source:
 			if !ok {
+				// source 正常关闭而 ctx 未取消：把残余批次冲完并交付。
 				b.flush(ctx, batch, results)
 				return
 			}
@@ -131,7 +134,9 @@ func (b *Batcher) Run(
 				timer = time.NewTimer(b.window)
 			}
 			if len(batch) >= b.maxSize {
-				b.flush(ctx, batch, results)
+				if !b.flush(ctx, batch, results) {
+					return
+				}
 				batch = nil
 				stopTimer()
 			}
@@ -142,9 +147,12 @@ func (b *Batcher) Run(
 // flush = V1 的 _flush + _flush_llm（translator.py:365-497）。
 func (b *Batcher) flush(
 	ctx context.Context, batch []domain.Event, results chan<- domain.RenderedMessage,
-) {
+) bool {
 	if len(batch) == 0 {
-		return
+		return ctx.Err() == nil
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 
 	b.sinceLog += len(batch)
@@ -155,18 +163,23 @@ func (b *Batcher) flush(
 		}
 	}
 
-	// 冲刷时的 ctx 可能已经因为退出被取消。**不能**直接用 ctx：
-	// V1 关闭时是把残余批次正常翻完再退出的（translator.py:323-326），
-	// 用已取消的 ctx 会让最后几条消息全变成「context canceled」错误文案，
-	// 用户看到一堆凭空出现的失败。
-	flushCtx := context.WithoutCancel(ctx)
+	send := func(msg domain.RenderedMessage) bool {
+		select {
+		case results <- msg:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 
 	if len(batch) == 1 {
 		// 单条：走完整的混合语言拆分（_translate_with_mixed_lang）
 		ev := batch[0]
-		translated, state, provider, model := b.tr.translateOne(flushCtx, ev.Text)
-		results <- b.tr.finish(&ev, translated, state, provider, model)
-		return
+		res := b.tr.translateOne(ctx, ev.Text)
+		if ctx.Err() != nil {
+			return false
+		}
+		return send(b.tr.finish(&ev, res))
 	}
 
 	sep := b.tr.batchSeparator()
@@ -179,42 +192,64 @@ func (b *Batcher) flush(
 	// 不逐条做混合语言拆分——拆分只发生在单条分支和下面的回退里。
 	// 也就是说，一批里夹着的纯中文消息也会被一起送去翻译。
 	// 这是 V1 的真实行为，不要「顺手修正」成逐条判断。
-	out, state, provider, model := b.tr.callAPI(flushCtx, strings.Join(texts, sep))
-
-	if state == "error" {
-		// V1 translator.py:483-497：批量路径出错时**整批**都显示同一条错误文案。
-		// 结果与 V1 一致，但少走一趟必然同样失败的逐条回退（V1 里
-		// 逐条回退只在「调用成功但分隔符没回显」时发生，见下一段）。
-		for i := range batch {
-			ev := batch[i]
-			results <- b.tr.finish(&ev, out, "error", "", "")
-		}
-		return
+	res := b.tr.callAPI(ctx, strings.Join(texts, sep))
+	if ctx.Err() != nil {
+		return false
 	}
 
-	parts := strings.Split(out, sep)
+	if res.state == "error" || res.state == "placeholder" {
+		// 整批共享同一个失败结果；错误/占位不是译文，既不计成功也不写缓存。
+		res.cacheable, res.failed = false, true
+		for i := range batch {
+			ev := batch[i]
+			if !send(b.tr.finish(&ev, res)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	parts := strings.Split(res.text, sep)
 	if len(parts) == len(batch) {
 		// 拆分成功：按顺序分配（V1 translator.py:449-452）
 		for i := range batch {
 			ev := batch[i]
-			results <- b.tr.finish(&ev, strings.TrimSpace(parts[i]), "llm", provider, model)
+			part := strings.TrimSpace(parts[i])
+			item := res
+			item.text, item.state, item.failed = part, "llm", false
+			if part == "" || part == "〔未配置 Provider〕" {
+				// 某个槽位缺失：只有这一项回退原文，不把错误/占位固化。
+				item.text, item.state, item.failed, item.cacheable = ev.Text, "partial", true, false
+			}
+			if !send(b.tr.finish(&ev, item)) {
+				return false
+			}
 		}
-		return
+		return true
 	}
 
 	// 拆分失败：LLM 没按分隔符回显，逐条重新翻译。
 	// 不这么做的话整段译文会全挂到第一条上，后面几条拿到的是别人的翻译
 	// ——比翻译失败更坏，因为用户看不出错（V1 translator.py:453-462）。
 	for i := range batch {
-		ev := batch[i]
-		translated, st, p, m := b.tr.translateOne(flushCtx, ev.Text)
-		if st == "error" {
-			// V1 translator.py:461-462 的 `except: translations[m.text] = m.text`
-			// 回退成原文，并且**照常写缓存**（465 行在 try/except 之外）。
-			// 状态单独取名而不是复用 "error"：finish 对 "error" 不写缓存
-			// （缺陷 D14 的约束），而这里 V1 是写的。
-			translated, st = ev.Text, "fallback"
+		if ctx.Err() != nil {
+			return false
 		}
-		results <- b.tr.finish(&ev, translated, st, p, m)
+		ev := batch[i]
+		item := b.tr.translateOne(ctx, ev.Text)
+		if ctx.Err() != nil {
+			return false
+		}
+		if item.failed || item.state == "error" || item.state == "placeholder" {
+			// 批量回显失败后的逐条兜底：某个子项仍失败/未配置，只回退该项原文。
+			// V1 在 fallback 后照常缓存原文；这会固化失败，V2 明确不缓存、不计成功。
+			item.text, item.state = ev.Text, "fallback"
+			item.provider, item.model = "", ""
+			item.cacheable, item.failed = false, true
+		}
+		if !send(b.tr.finish(&ev, item)) {
+			return false
+		}
 	}
+	return true
 }

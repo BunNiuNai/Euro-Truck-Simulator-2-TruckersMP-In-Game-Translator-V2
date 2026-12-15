@@ -322,6 +322,9 @@ void* provideSettingsWindow(Session& s, const std::wstring& uri) {
 // 期望状态可能变过（重放、改配置），所以先销毁再按新规格重建——
 // create() 在窗口已存在时会早退，不重建的话新规格会静默不生效。
 bool applyDisplay(const Json& spec, Session& s, std::string& err) {
+    // 先拆 WebView 再销毁窗口；即使宿主窗口已被外部销毁（valid=false），
+    // 这里也要清掉可能仍绑着旧 HWND 的 controller，保证随后 attach 重建。
+    s.webview.close();
     if (s.window.valid()) {
         // ⚠️ 必须**先**把 WebView 拆掉，再销毁窗口。
         //
@@ -330,7 +333,6 @@ bool applyDisplay(const Json& spec, Session& s, std::string& err) {
         // Navigate 一次，controller 依旧指向那个**已经销毁的窗口**，而回包
         // 照报 ready:true。表现就是「窗口在、页面没了」，而且上层完全看不出
         // 异常。每次断线重连、每次 display.create 都会命中这条路。
-        s.webview.close();
         s.window.destroy();
     }
 
@@ -740,6 +742,12 @@ std::string handleMessage(const std::string& raw, Session& session, bool& stop) 
             return errorReply("NO_WINDOW", "尚未创建窗口，请先发送 display.create", id).dump();
         }
         const bool ok = session.window.focus();
+        // 热键呼出走的正是这条路径（Go 的 OnHotkey 先调 FocusWindow，并不会
+        // 先发 display.visible）。只显示宿主 HWND 不够：controller 还保持
+        // IsVisible=FALSE 时页面不会出现。show() 记住“请求可见”并立即协调；
+        // 若宿主最终仍被系统压住/隐藏，syncVisibility 会按真实宿主状态处理。
+        session.webview.show();
+        session.webview.syncVisibility();
 
         // 把鼠标也挪到窗口上。
         //

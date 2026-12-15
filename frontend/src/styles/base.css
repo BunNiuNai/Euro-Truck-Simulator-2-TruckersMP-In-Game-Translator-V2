@@ -18,11 +18,17 @@ body {
   font-family: var(--font-ui);
   font-size: 12px;
   line-height: 1.5;
-  /* 底色带 alpha：既让材质透出来，又在没有材质时（浏览器里）仍然可读 */
-  background: var(--layer-bg);
+  /* 悬浮窗自带会随 window_opacity 变化的背景层；body 必须透明才能露出
+     原生材质。设置窗则是完全不透明的常规应用窗口。 */
+  background: transparent;
   /* 悬浮窗是浮在游戏上的，整窗选中文本会干扰拖拽与点击 */
   user-select: none;
   -webkit-user-select: none;
+}
+
+html[data-page='settings'],
+html[data-page='settings'] body {
+  background: var(--layer-bg);
 }
 
 #app {

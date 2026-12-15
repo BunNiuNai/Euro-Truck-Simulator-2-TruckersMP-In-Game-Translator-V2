@@ -13,9 +13,14 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, ApiError } from '../../api/client'
-import { onEvent } from '../../composables/useEvents'
+import { onEvent, onResync } from '../../composables/useEvents'
 import { showNotice } from '../../composables/useNotice'
 import type { Envelope } from '../../api/types'
+import {
+  appendLogLine,
+  MAX_LOG_LINES,
+  mergeLogSnapshot,
+} from '../logsBuffer'
 
 const lines = ref<string[]>([])
 const dir = ref('')
@@ -24,6 +29,31 @@ const loading = ref(false)
 const autoScroll = ref(true)
 
 const viewer = ref<HTMLElement | null>(null)
+
+let alive = true
+/** 重载请求号：只有最新一轮的响应可以覆盖界面；旧响应/旧错误直接丢弃。 */
+let reloadSeq = 0
+
+/**
+ * 已收到的 SSE 行（只保留最近 MAX_LOG_LINES 行），以及逐行递增的序号。
+ * 重载开始时记住序号；响应回来后取 `liveLog` 中该序号之后的行接到快照后面，
+ * 这样请求在途期间到达的日志行不会被旧快照覆盖，并发重载也各自有正确的起点。
+ */
+const liveLog: string[] = []
+let liveSeq = 0
+
+function recordLiveLine(line: string): void {
+  liveLog.push(line)
+  liveSeq += 1
+  if (liveLog.length > MAX_LOG_LINES) {
+    liveLog.splice(0, liveLog.length - MAX_LOG_LINES)
+  }
+}
+
+function liveLinesSince(fromSeq: number): string[] {
+  const baseSeq = liveSeq - liveLog.length
+  return liveLog.slice(Math.max(0, fromSeq - baseSeq))
+}
 
 /**
  * 判定行的级别。
@@ -39,17 +69,22 @@ function levelOf(line: string): 'info' | 'warn' | 'error' {
 const rendered = computed(() => lines.value.map((text) => ({ text, level: levelOf(text) })))
 
 async function reload(): Promise<void> {
+  if (!alive) return
+  const requestId = ++reloadSeq
+  const liveFrom = liveSeq
   loading.value = true
   try {
     const r = await api.getLogs(300)
-    lines.value = r.lines ?? []
+    if (!alive || requestId !== reloadSeq) return
+    lines.value = mergeLogSnapshot(r.lines ?? [], liveLinesSince(liveFrom))
     dir.value = r.dir ?? ''
     files.value = r.files ?? []
     scrollToEnd()
   } catch (e) {
+    if (!alive || requestId !== reloadSeq) return
     showNotice(`读取日志失败：${e instanceof ApiError ? e.message : String(e)}`, 'error', 4000)
   } finally {
-    loading.value = false
+    if (requestId === reloadSeq) loading.value = false
   }
 }
 
@@ -84,34 +119,45 @@ function scrollToEnd(): void {
 const disposers: Array<() => void> = []
 
 function handleEvent(env: Envelope): void {
-  if (env.type !== 'log.appended') return
+  if (!alive || env.type !== 'log.appended') return
   const p = env.payload as { level?: string; module?: string; text?: string }
-  lines.value = [...lines.value, `[${p.level ?? '?'}] [${p.module ?? '?'}] ${p.text ?? ''}`]
+  const line = `[${p.level ?? '?'}] [${p.module ?? '?'}] ${p.text ?? ''}`
+  recordLiveLine(line)
+  lines.value = appendLogLine(lines.value, line)
   scrollToEnd()
 }
 
 onMounted(async () => {
+  alive = true
   disposers.push(onEvent(handleEvent))
+  // SSE 重连后（以及首次连接）补拉快照，把断线期间漏掉的日志补齐；
+  // 若此时已有更早的 reload 在途，它会被最新请求号判为过期而不覆盖新快照。
+  disposers.push(onResync(() => reload()))
   await reload()
 })
 
 onBeforeUnmount(() => {
+  alive = false
+  // 让所有在途重载作废：它们返回后不得再写 lines/loading，也不弹过期错误。
+  reloadSeq += 1
+  loading.value = false
   for (const d of disposers) d()
   disposers.length = 0
+  liveLog.length = 0
 })
 </script>
 
 <template>
   <div class="tab">
     <div class="toolbar">
-      <button class="btn" :disabled="loading" @click="reload">🔄 刷新</button>
-      <button class="btn" @click="revealDir">📂 打开日志文件夹</button>
+      <button type="button" class="btn" :disabled="loading" @click="reload">🔄 刷新</button>
+      <button type="button" class="btn" @click="revealDir">📂 打开日志文件夹</button>
       <span class="spacer" />
       <label class="check">
         <input v-model="autoScroll" type="checkbox" />
         <span>自动滚动</span>
       </label>
-      <button class="btn danger" @click="removeAll">🗑 删除日志</button>
+      <button type="button" class="btn danger" @click="removeAll">🗑 删除日志</button>
     </div>
 
     <div class="path">
@@ -119,7 +165,7 @@ onBeforeUnmount(() => {
       <span class="count">{{ lines.length }} 行 / {{ files.length }} 个文件</span>
     </div>
 
-    <div ref="viewer" class="viewer">
+    <div ref="viewer" class="viewer" role="log" aria-live="polite" aria-label="日志">
       <p v-if="rendered.length === 0" class="empty">暂无日志</p>
       <div v-for="(l, i) in rendered" :key="i" class="line" :class="l.level">{{ l.text }}</div>
     </div>
@@ -219,11 +265,11 @@ onBeforeUnmount(() => {
 }
 
 .line.warn {
-  color: #f59e0b;
+  color: var(--warn);
 }
 
 .line.error {
-  color: #ef4444;
+  color: var(--msg-error);
 }
 
 .empty {
