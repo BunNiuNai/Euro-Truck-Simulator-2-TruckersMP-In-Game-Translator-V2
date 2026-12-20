@@ -9,7 +9,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
-    "test": "node --test tests/messageModel.test.ts tests/contextMenuGeometry.test.ts tests/settingsLogic.test.ts"
+    "test": "node --test tests/messageModel.test.ts tests/contextMenuGeometry.test.ts tests/settingsLogic.test.ts tests/stickyScroll.test.ts"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.8",

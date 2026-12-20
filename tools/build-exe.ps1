@@ -22,6 +22,9 @@ param(
 
 # -X 要精确到「包路径.变量名」。模块名见 backend/go.mod（末尾是 /backend），
 # 路径写错时 go **不报错**，只是版本号悄悄不变——所以 build 完会回读自检。
+# main.version 用于 `-version` 和启动日志；api.Version 供 /api/health 给界面显示。
+# 两处必须一起注入，否则命令行显示的仍是开发版默认值。
+$MainPkgVar = 'main.version'
 $ApiPkgVar = 'github.com/BunNiuNai/ets2-translator-v2/backend/internal/api.Version'
 
 $ErrorActionPreference = 'Stop'
@@ -150,7 +153,7 @@ try {
     $ld = '-s -w -H=windowsgui'
     if ($Version) {
         if ($Version -match '\s') { Die "版本号不能含空格：'$Version'（-X 的值遇空格会被拆成两个参数）" }
-        $ld = "$ld -X $ApiPkgVar=$Version"
+        $ld = "$ld -X $MainPkgVar=$Version -X $ApiPkgVar=$Version"
     }
     & $Go build -trimpath -ldflags $ld -o $Output ./cmd/translator
     if ($LASTEXITCODE -ne 0) { Die 'go build 失败' }
