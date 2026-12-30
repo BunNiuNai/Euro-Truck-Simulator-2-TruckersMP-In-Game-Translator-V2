@@ -3,10 +3,6 @@
 > ### 联机聊天，不再只看懂一半。
 > 让 ETS2 × TruckersMP 的每一次对话，都自动说你的语言。
 
-<p align="center">
-  <img src="frontend/public/xintubiao.png" width="180" alt="ETS2 Translator" />
-</p>
-
 **你在游戏里打汉字，队友看到的是英文。队友打日语、俄语、西班牙语，你看到的是中文。**
 聊天日志自动读取、实时翻译、悬浮窗常驻游戏上方、热键一键发送——一条龙贯通，从头到尾不用切屏。
 
