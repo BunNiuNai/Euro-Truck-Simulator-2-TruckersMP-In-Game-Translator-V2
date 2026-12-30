@@ -819,6 +819,12 @@ func bootstrap() *app {
 		//   InFlight = 「这句此刻正在翻」——跨并发，等待者复用别人的结果
 		// 少了它，多人同时刷同一句话时每个请求都会真的打一次 API。
 		InFlight: cache.NewInFlight(300),
+		// 翻译失败时界面只显示原文（不再显示「[翻译失败] …」），
+		// 失败原因靠这条回调进日志，否则 Provider 挂了 / 密钥失效在界面上
+		// 和日志里都查不到。
+		OnTranslateFailed: func(original, reason string) {
+			log.Warn("LLM", fmt.Sprintf("翻译失败，界面已回退原文 | 原因: %s | 原文: %s", reason, original))
+		},
 	}
 	// 批量翻译：V1 translator.py:354-363 的 0.3 秒聚集窗口 + 满 8 条合并。
 	//
@@ -1400,6 +1406,11 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 				}
 				if !changed || fresh == nil {
 					continue
+				}
+				// 与设置页保存一样记一条改动明细：手改 config.json 也是
+				// 「设置操作」，排查「配置怎么就变了」时同样需要这条线索。
+				for _, c := range config.DiffConfig(srv.Config(), fresh) {
+					a.log.Info("SET", "  · "+c)
 				}
 				// 就地写入共享对象（不能换指针，理由见 handleConfig 的说明）
 				srv.UpdateConfig(func(c *config.Config) { *c = *fresh })

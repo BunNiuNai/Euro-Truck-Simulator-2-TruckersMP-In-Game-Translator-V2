@@ -245,7 +245,8 @@ func TestEndToEndDictHitInsideMixedSegment(t *testing.T) {
 	}
 }
 
-// 全部 Provider 失败时，用户看到的文案必须与 V1 一致。
+// 全部 Provider 失败时，界面直接显示原文（V1 显示「[翻译失败] …」，V2 按用户要求改掉）。
+// 状态仍是 error：不缓存、不计成功。
 func TestEndToEndAllProvidersFailMessage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
@@ -273,7 +274,7 @@ func TestEndToEndAllProvidersFailMessage(t *testing.T) {
 	if msg.CacheState != "error" {
 		t.Errorf("状态 = %q，期望 error", msg.CacheState)
 	}
-	if msg.Translated != "[翻译失败] 所有 Provider 翻译失败" {
-		t.Errorf("文案 = %q，应与 V1 逐字一致", msg.Translated)
+	if msg.Translated != "why did you ram me" {
+		t.Errorf("文案 = %q，失败时应回退为原文", msg.Translated)
 	}
 }

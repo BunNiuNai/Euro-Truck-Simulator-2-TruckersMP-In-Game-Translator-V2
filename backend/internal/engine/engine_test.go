@@ -197,14 +197,20 @@ func TestCacheDisabledStillWorks(t *testing.T) {
 func TestErrorIsNotCached(t *testing.T) {
 	llm := &fakeLLM{err: errors.New("boom")}
 	tr := newTranslator(t, llm, true)
+	var reason string
+	tr.OnTranslateFailed = func(_, r string) { reason = r }
 	ctx := context.Background()
 
 	first := tr.Translate(ctx, ev("hello world"))
 	if first.CacheState != "error" {
 		t.Fatalf("期望状态 error，实际 %q", first.CacheState)
 	}
-	if !strings.Contains(first.Translated, "boom") {
-		t.Errorf("错误文本应可见，实际 %q", first.Translated)
+	// 失败原因不进界面，界面直接显示原文；原因经 OnTranslateFailed 回调上报。
+	if first.Translated != "hello world" {
+		t.Errorf("翻译失败应回退显示原文，实际 %q", first.Translated)
+	}
+	if !strings.Contains(reason, "boom") {
+		t.Errorf("失败原因应通过 OnTranslateFailed 上报，实际未见 boom")
 	}
 
 	// 网络恢复

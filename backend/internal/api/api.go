@@ -486,6 +486,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// 前端回传的就是真实密钥（不再有哨兵要还原）。
 		// `config.Save` 内部会在落盘时加密——加密的时机与 V1 完全一致。
 
+		// 保存前留一份快照，用于逐字段比较出「用户到底改了什么」并写进日志。
+		// 必须在就地改写 s.cfg **之前**取，否则前后是同一份对象，比不出差异。
+		before := s.Config()
+
 		if err := config.Save(&incoming); err != nil {
 			writeErr(w, http.StatusInternalServerError, domain.ErrTranslateFailed, err.Error())
 			return
@@ -504,6 +508,21 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		sharedCfg := s.cfg
 		s.mu.Unlock()
+
+		// ── 设置操作审计 ──
+		// 把每一项改动单独记一行，用户在设置页的「日志」标签里就能看到
+		// 自己刚才动了什么；密钥类字段已由 DiffConfig 脱敏，不会出现明文。
+		if s.opts.Log != nil {
+			changes := config.DiffConfig(before, &incoming)
+			if len(changes) == 0 {
+				s.opts.Log.Info("SET", "设置已保存（无改动）")
+			} else {
+				s.opts.Log.Info("SET", fmt.Sprintf("设置已保存，%d 项改动：", len(changes)))
+				for _, c := range changes {
+					s.opts.Log.Info("SET", "  · "+c)
+				}
+			}
+		}
 
 		if s.opts.OnConfigChanged != nil {
 			// ⚠️ 传**共享对象本身**，不能传副本的地址。

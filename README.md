@@ -11,7 +11,7 @@
 [![Vue 3](https://img.shields.io/badge/Vue-3-42B883?logo=vue.js&logoColor=white)](#)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](#)
 [![Windows 10+](https://img.shields.io/badge/Windows-10%201809%2B-0078D6?logo=windows&logoColor=white)](#)
-[![版本](https://img.shields.io/badge/版本-v0.12.5-3b82f6)](#)
+[![版本](https://img.shields.io/badge/版本-v0.12.7-3b82f6)](#)
 
 <p align="center">
   <strong>不注入 · 不 Hook · 不改内存 · 不拦封包</strong><br/>
@@ -177,7 +177,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 📜 版本与历史
 
-- 当前版本：**v0.12.5**（修复窗口不透明度滑块不生效：恢复整窗透明，去掉 Win11 Mica 材质，保存后实时生效）
+- 当前版本：**v0.12.7**（翻译失败时界面直接显示原文，失败原因只进日志；v0.12.6 设置保存写入改动明细日志；v0.12.5 修复窗口不透明度滑块）
 - 旧版 V1（Python + Tkinter）已冻结，不再并行维护；历史文档合并至本文
 - 早期架构草案、实施计划、审计报告可通过 Git 历史找回
 

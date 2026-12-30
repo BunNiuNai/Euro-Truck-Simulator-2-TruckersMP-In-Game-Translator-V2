@@ -110,19 +110,23 @@ func TestMixedPartialFailureIsNotCached(t *testing.T) {
 }
 
 // 纯外来文本失败时是**整条** error（走 callAPI 的失败分支），
-// 不要与上面的片段回退混为一谈：那条消息没有产出，必须能被上层看见
-// 并用失败文案占位（V1 translator.py:483-497 整批同一条错误文案）。
+// 界面回退显示原文；状态仍是 error（不缓存、不计成功），失败原因进日志。
 func TestPureForeignFailureStaysError(t *testing.T) {
 	llm := &fakeLLM{err: errors.New("[网络错误] 连接超时")}
 	tr := newTranslator(t, llm, false)
+	var reason string
+	tr.OnTranslateFailed = func(_, r string) { reason = r }
 
 	msg := tr.Translate(context.Background(), ev("hello world"))
 
 	if msg.CacheState != "error" {
 		t.Errorf("纯外来文本整条失败时状态应为 error，实际 %q", msg.CacheState)
 	}
-	if !strings.Contains(msg.Translated, "网络错误") {
-		t.Errorf("整条失败时应带上失败原因，实际 %q", msg.Translated)
+	if msg.Translated != "hello world" {
+		t.Errorf("整条失败时界面应回退原文，实际 %q", msg.Translated)
+	}
+	if !strings.Contains(reason, "网络错误") {
+		t.Errorf("失败原因应通过回调上报，实际 %q", reason)
 	}
 	// Provider 不该在失败时被编造出来
 	if msg.Provider != "" || msg.Model != "" {

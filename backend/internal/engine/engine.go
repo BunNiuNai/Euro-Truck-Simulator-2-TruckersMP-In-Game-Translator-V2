@@ -95,6 +95,14 @@ type Translator struct {
 	// 为 nil 表示逐条翻译——API 的同步入口与测试都走这条。
 	Batch *Batcher
 
+	// OnTranslateFailed 在某条消息翻译失败、界面已回退显示原文时被调用，
+	// 参数是（原文, 失败原因）。为 nil 表示不通知。
+	//
+	// 界面上不再展示失败原因（用户要求「翻不出来就显示原文」），所以原因
+	// 只能靠这条回调进日志——否则 Provider 挂了、密钥失效这类问题在界面上
+	// 完全看不出来，日志里也查不到。
+	OnTranslateFailed func(original, reason string)
+
 	mu    sync.Mutex
 	stats domain.Stats
 
@@ -224,6 +232,25 @@ func (t *Translator) finish(ev *domain.Event, res translationResult) domain.Rend
 		t.mu.Lock()
 		t.stats.Translated++
 		t.mu.Unlock()
+	}
+
+	// 翻译失败 → 界面直接显示原文，不再显示「[翻译失败] …」。
+	//
+	// 为什么在 finish 里统一处理：单条、批量整批失败、混合片段失败最终都
+	// 经过这里，改一处三条路径同时生效。状态**仍然是 error**：
+	//   · 不写缓存（否则 Provider 恢复后同一条消息仍命中失败结果，见 D14）
+	//   · 不计入 translated 统计
+	//   · 前端据 Translated == Original 判定为普通消息，不用错误样式，
+	//     原文行也不会重复显示（MessageItem 的 original !== translated 判断）
+	// 失败原因通过 OnTranslateFailed 进日志，界面上看不到。
+	if res.state == "error" {
+		reason := res.text
+		res.text = ev.Text
+		res.provider, res.model = "", ""
+		res.cacheable = false
+		if t.OnTranslateFailed != nil {
+			t.OnTranslateFailed(ev.Text, reason)
+		}
 	}
 
 	// 只缓存完整成功且有真实译文的最终结果。错误、占位文案、混合片段失败、
