@@ -53,9 +53,8 @@ function pickTheme(t: ThemeMode): void {
   update({ theme: t })
 }
 
-/** 拖不透明度滑块时同步预览底色 */
+/** 不透明度写入待保存的配置；保存后由 Go 下发给 native 的窗口级 alpha */
 function setOpacity(v: number): void {
-  previewTheme(currentTheme.value, v)
   update({ window_opacity: v })
 }
 
@@ -204,7 +203,7 @@ onBeforeUnmount(() => unregister?.())
 
       <Field
         label="不透明度"
-        :hint="`${Math.round(cfg.window_opacity * 100)}%`"
+        :hint="`${Math.round(cfg.window_opacity * 100)}% · 整个悬浮窗（含文字）一起变透明，保存后生效`"
         :error="issueOf('window_opacity')"
         for-id="setting-window-opacity"
       >

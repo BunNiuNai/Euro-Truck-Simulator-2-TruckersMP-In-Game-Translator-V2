@@ -375,19 +375,20 @@ defineExpose({
   border: 1px solid var(--overlay-border);
   border-radius: var(--overlay-radius);
   overflow: hidden;
-  /* 只有这层背景读取 --window-alpha。WebView 与 Windows 窗口都保持完全不透明，
-     因此滑块再低，文字、图标和滚动条也不会跟着变淡。 */
+  /* 透明度由 native 的窗口级 alpha 统一控制（见 backend main.go）：整个悬浮窗
+     一起变透明，背后的游戏才透得出来。这里保持实色渐变，不能再叠一层半透明，
+     否则背景会比文字更淡（双重透明）。 */
   background: linear-gradient(
     145deg,
-    rgba(var(--overlay-bg-start), var(--window-alpha)) 0%,
-    rgba(var(--overlay-bg-end), var(--window-alpha)) 100%
+    rgb(var(--overlay-bg-start)) 0%,
+    rgb(var(--overlay-bg-end)) 100%
   );
   box-shadow:
     inset 0 1px 0 var(--overlay-top-highlight),
     inset 0 0 0 1px rgba(255, 255, 255, 0.025);
 }
 
-/* 柔光只用强调色，不随主题变成灰色；跟随透明度一起淡入淡出。 */
+/* 柔光只用强调色，不随主题变成灰色。 */
 .overlay::before {
   content: '';
   position: absolute;
@@ -405,7 +406,7 @@ defineExpose({
       color-mix(in srgb, var(--accent) 14%, transparent) 0%,
       transparent 66%
     );
-  opacity: calc(var(--window-alpha) * 0.9);
+  opacity: 0.9;
 }
 
 .accent-line {

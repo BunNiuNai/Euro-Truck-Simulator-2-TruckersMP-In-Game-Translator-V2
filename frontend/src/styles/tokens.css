@@ -13,10 +13,11 @@
  * 但**消息语义色必须保留**：译文金、玩家名蓝、自己绿、错误红是信息载体
  * （读者靠颜色区分消息类型），不是装饰。浅色主题下它们被压深以保证对比度。
  *
- * ══ 半透明只属于背景 ═════════════════════════════════════
- * 设置页使用不透明的 --layer-bg；悬浮窗自己的渐变背景由 --overlay-* 组成，
- * 只有这些背景层读取 --window-alpha。文字、描边、进度等保持实色，绝不把
- * window_opacity 交给 Win32 的整窗 alpha（那会把文字和游戏背景一起洗淡）。
+ * ══ 整窗透明度由 native 负责 ═════════════════════════════
+ * 设置页使用不透明的 --layer-bg；悬浮窗的渐变背景由 --overlay-* 组成，这里
+ * 保持实色。window_opacity 由 Go 下发给 native 的窗口级 alpha（WS_EX_LAYERED
+ * + SetLayeredWindowAttributes），整个悬浮窗（背景与文字）一起变透明，背后的
+ * 游戏才透得出来。CSS 不能再叠一层半透明，否则背景会比文字更淡（双重透明）。
  */
 
 :root {
@@ -36,8 +37,6 @@
      这条标题带由原生接管拖拽，里面的控件收不到鼠标事件。 */
   --caption-height: 32px;
 
-  /* 仅悬浮窗背景层的不透明度，由配置的 window_opacity 注入（useTheme.ts） */
-  --window-alpha: 0.85;
   --overlay-radius: 10px;
 
   /* ── 动效（Fluent motion）── */
@@ -87,7 +86,7 @@
   --msg-rule: rgba(255, 255, 255, 0.12);
 
   /* 悬浮窗「深海玻璃」配色：深蓝底 + 随强调色变化的柔光，不再是一层灰雾。
-     背景 RGB 三元组供 rgb(var(--x) / var(--window-alpha)) 控制透明度。 */
+     背景 RGB 三元组供 rgb(var(--x)) 组成实色渐变（整窗透明度由 native 控制）。 */
   --overlay-bg-start: 24, 35, 58;
   --overlay-bg-end: 9, 14, 27;
   --overlay-border: rgba(151, 194, 255, 0.2);

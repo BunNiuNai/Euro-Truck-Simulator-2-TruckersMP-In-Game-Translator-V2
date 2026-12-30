@@ -11,7 +11,10 @@
  *
  * 两个窗口是独立的 JS 环境，各自应用各自的主题；同步靠 SSE 的
  * config.reloaded（见 useConfig 的 watch）。本模块在 main.ts 中被导入，
- * 所以设置页与悬浮窗都会应用主题、透明度与强调色，不依赖设置页是否打开。
+ * 所以设置页与悬浮窗都会应用主题与强调色，不依赖设置页是否打开。
+ *
+ * 窗口不透明度不在这里处理：它由 Go 下发给 native 的窗口级 alpha，见
+ * backend/cmd/translator/main.go。
  */
 import { computed, readonly, ref, watch } from 'vue'
 import { useConfig } from './useConfig'
@@ -23,11 +26,6 @@ export type ResolvedTheme = 'dark' | 'light'
 /** 配置里的取值可能是任意字符串，收敛到合法集合 */
 function normalizeMode(raw: unknown): ThemeMode {
   return raw === 'light' || raw === 'system' || raw === 'dark' ? raw : 'dark'
-}
-
-function normalizeOpacity(raw: unknown): number {
-  const n = typeof raw === 'number' ? raw : Number(raw)
-  return Number.isFinite(n) ? Math.min(1, Math.max(0.2, n)) : 0.85
 }
 
 const media = window.matchMedia('(prefers-color-scheme: light)')
@@ -56,11 +54,8 @@ function writeCached(m: ThemeMode): void {
 /** 已提交的（本地配置里的）主题。预览另用 previewMode，不污染这份值。 */
 const mode = ref<ThemeMode>(readCached() ?? 'dark')
 const systemTheme = ref<ResolvedTheme>(media.matches ? 'light' : 'dark')
-/** 预览覆盖：主题与不透明度。配置变化（保存/重载/取消）时清除。 */
+/** 预览覆盖：主题。配置变化（保存/重载/取消）时清除。 */
 const previewMode = ref<ThemeMode | null>(null)
-const previewOpacity = ref<number | null>(null)
-/** 配置里的不透明度（已规范化） */
-const committedOpacity = ref(0.85)
 
 /** 当前实际生效的主题（把 system 解析成具体的深/浅，叠加上预览）。 */
 const resolved = computed<ResolvedTheme>(() => {
@@ -68,21 +63,11 @@ const resolved = computed<ResolvedTheme>(() => {
   return active === 'system' ? systemTheme.value : active
 })
 
-const effectiveOpacity = computed(() => previewOpacity.value ?? committedOpacity.value)
-
 /** 把结果写到 <html data-theme>，CSS 变量据此切换。 */
 watch(
   resolved,
   (t) => {
     document.documentElement.dataset.theme = t
-  },
-  { immediate: true },
-)
-
-watch(
-  effectiveOpacity,
-  (v) => {
-    document.documentElement.style.setProperty('--window-alpha', v.toFixed(2))
   },
   { immediate: true },
 )
@@ -109,7 +94,7 @@ function applyAccent(raw: unknown): void {
 const { config, dirtyKeys } = useConfig()
 
 /**
- * 从配置同步主题 / 不透明度 / 强调色。
+ * 从配置同步主题 / 强调色。
  * 放在 watch 里而不是只在挂载时调用一次：另一个窗口改了配置会通过 SSE
  * 触发 config.reloaded → useConfig 重新拉取 → 这里自动跟上。
  */
@@ -118,11 +103,9 @@ watch(
   (c) => {
     if (!c) return
     mode.value = normalizeMode(c.theme)
-    committedOpacity.value = normalizeOpacity(c.window_opacity)
     // 保存成功、重载（含取消）都会换一份 config 对象：预览到此结束，
     // 显示回到配置所描述的状态。
     previewMode.value = null
-    previewOpacity.value = null
     applyAccent(c.accent_color)
     if (!dirtyKeys.value.has('theme')) writeCached(mode.value)
   },
@@ -153,7 +136,6 @@ export function useTheme() {
  * 设置页随后用 patchConfig 写入本地（脏）配置，保存后才会落盘；
  * 取消或 config.reloaded 使配置回滚时，watch(config) 会清掉预览。
  */
-export function previewTheme(next: ThemeMode, opacity?: number): void {
+export function previewTheme(next: ThemeMode): void {
   previewMode.value = normalizeMode(next)
-  if (opacity !== undefined) previewOpacity.value = normalizeOpacity(opacity)
 }

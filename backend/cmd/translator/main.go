@@ -1224,12 +1224,24 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 	if a.cfg.WinH > 0 {
 		disp.Height = a.cfg.WinH
 	}
-	// native 窗口必须始终完全不透明。窗口级 alpha
-	// （WS_EX_LAYERED + SetLayeredWindowAttributes）会把 WebView 中的文字也一起
-	// 变淡；在低不透明度下，连游戏里的文字都会一起透出来。现在只由前端给悬浮窗
-	// 的背景渐变读取 cfg.WindowOpacity，文字保持实色，原生 Mica/Acrylic 也还有
-	// 可见的空间。display.opacity 字段保留给 native 通用 API/旧调用兼容。
-	disp.Opacity = 1.0
+	// 不透明度按 V1 的语义交给 native 的窗口级 alpha（WS_EX_LAYERED +
+	// SetLayeredWindowAttributes）：整个悬浮窗（背景与文字）一起变透明，
+	// 背后的游戏能透出来。
+	//
+	// ⚠️ 曾经改成「native 固定 1.0、只让前端 CSS 的背景渐变半透明」，结果在
+	// Windows 11 上滑块几乎无效：窗口背后是 DWM 的 Mica 材质，它只采样桌面
+	// 壁纸、不显示背后的窗口/游戏，CSS 再透明也只能透出壁纸色调。所以现在
+	// 恢复整窗 alpha，前端不再叠 --window-alpha（背景渐变保持实色，避免双重透明）。
+	opacity := a.cfg.WindowOpacity
+	if opacity <= 0 || opacity > 1 {
+		// 0 会让窗口彻底看不见（用户会以为程序没启动），
+		// 配置被改坏时回落到 V1 的默认值，而不是交出一个看不见的窗口。
+		opacity = 0.8
+	}
+	disp.Opacity = opacity
+	// 整窗 alpha 下不能再开 Mica/Acrylic：材质采样的是壁纸（或把游戏糊掉），
+	// 会从半透明窗口里透出与游戏无关的颜色。透明只由窗口级 alpha 负责。
+	disp.Blur = "none"
 	disp.ClickThrough = a.cfg.ClickThrough
 	disp.Visible = true
 
@@ -1324,8 +1336,16 @@ func (a *app) runServe(addr, frontendDir, nativeExe string) {
 				!errors.Is(err, native.ErrNotConnected) {
 				a.log.Warn("HOT", "更新热键失败: "+err.Error())
 			}
-			// 不透明度由前端热读已提交配置并只调整悬浮窗背景层，不再下发整窗
-			// alpha；这里不调用 sup.SetOpacity，否则文字会和背景一起变淡。
+			// 不透明度走 native 的窗口级 alpha：保存后立即热应用，不重建窗口、
+			// 不会闪。配置被改坏时与启动时同样回落到 0.8。
+			opacity := cfg.WindowOpacity
+			if opacity <= 0 || opacity > 1 {
+				opacity = 0.8
+			}
+			if err := sup.SetOpacity(opacity); err != nil &&
+				!errors.Is(err, native.ErrNotConnected) {
+				a.log.Warn("UI", "应用窗口不透明度失败: "+err.Error())
+			}
 
 			// 主题变了要把窗口材质的深浅也切过去。
 			//

@@ -8,7 +8,7 @@ html,
 body {
   margin: 0;
   height: 100%;
-  /* html 保持透明，让 native 窗口的 Mica/Acrylic 材质能透上来 */
+  /* html 保持透明，由各页面自己的背景层（悬浮窗 .overlay / 设置页 --layer-bg）绘制 */
   background: transparent;
   color: var(--text);
   overflow: hidden; /* 悬浮窗自身不滚动，滚动发生在消息列表内部 */
@@ -18,8 +18,8 @@ body {
   font-family: var(--font-ui);
   font-size: 12px;
   line-height: 1.5;
-  /* 悬浮窗自带会随 window_opacity 变化的背景层；body 必须透明才能露出
-     原生材质。设置窗则是完全不透明的常规应用窗口。 */
+  /* 悬浮窗自带实色渐变背景层（整窗透明度由 native 的窗口级 alpha 控制）；
+     body 保持透明，不遮挡它。设置窗则是完全不透明的常规应用窗口。 */
   background: transparent;
   /* 悬浮窗是浮在游戏上的，整窗选中文本会干扰拖拽与点击 */
   user-select: none;
